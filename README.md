@@ -1,2 +1,65 @@
 # Mothership
-Integrated CPT/NEX1200 pressure-flow control, DG645 timing, and dual-Manta interferometry acquisition and analysis.
+
+Integrated gas control and dual-interferometry acquisition for the xLaPPLAs laboratory.
+
+This repository contains **Gas Interferometry Control v1.0.0**, combining **MFCPT 2.1.1** and **DG645 Manta Dual Acquisition 1.0.7** in one Qt application.
+
+## Capabilities
+
+- CPT pressure monitoring and NEX1200 flow control for up to three channels.
+- Manual flow control, automatic pressure control, and pressure–flow calibration scans.
+- DG645 timing and dual Allied Vision Manta acquisition for Nomarski and Mach–Zehnder interferometry.
+- Raw-image storage, phase reconstruction, and neutral-argon density analysis.
+- SQLite pressure/flow recording, history inspection, CSV and figure export.
+- Experiment-linked pressure/flow CSV, a common status display, and coordinated stop/cleanup.
+
+## Quick start — Windows
+
+Use 64-bit Python **3.11–3.13**. Clone the repository or download and extract its ZIP, then run:
+
+```bat
+install.bat
+run_demo.bat
+```
+
+For real equipment, run `run.bat`. Camera operation requires the matching **Vimba X SDK and VmbPy 1.2.3**. The SDK is optional for demo mode.
+
+```bat
+install.bat --wheel "C:\path\to\SDK-provided-vmbpy-wheel.whl"
+```
+
+Existing MFCPT settings, maps, and sessions remain under `%LOCALAPPDATA%\MFCPT\laboratory`; demo data uses the separate `demo` directory. Neither connecting nor launching the application automatically enables flow output.
+
+**Pressure/flow output and camera capture are started independently.** Stop All requests MFC shutdown and acquisition cancellation. It cannot cancel a DG645 pulse already scheduled by the instrument. Experiment-linked CSV timestamps are PC observation times, not hardware-synchronized exposure timestamps.
+
+## Documentation
+
+- [한국어 설치·사용 설명](README_KO.md)
+- [Validation results and limitations](VALIDATION.md)
+- [DG645 / Manta operation and analysis](docs/Acquisition_1.0.7_KO.md)
+- [MFCPT device and control details](docs/MFCPT_2.1.1_KO.txt)
+
+## Verification
+
+```bat
+Run_Tests.bat
+```
+
+The initial integration passed **190 checks**, with **18 skipped** because of missing Vimba dependencies or restricted localhost networking in the validation environment. Physical instruments were not used. The included demo smoke test covers simultaneous flow control, capture, phase/density analysis, history/export, stop confirmation, and shutdown.
+
+## Source layout
+
+| Path | Purpose |
+|---|---|
+| `app.py` | Integrated application entry point |
+| `integrated/` | Qt pressure interface, common window, experiment telemetry |
+| `app_core.py` | Original MFCPT control and recording engine |
+| `dualcam/` | DG645 communication, Manta acquisition, analysis and storage |
+| `tests_mfcpt/`, `tests_dualcam/`, `tests_integrated/` | Regression and integration checks |
+| `tools/` | Installation and offline validation utilities |
+
+## Screens
+
+![Pressure and flow control](docs/pressure_view.png)
+
+![Dual-camera acquisition and analysis](docs/acquisition_view.png)

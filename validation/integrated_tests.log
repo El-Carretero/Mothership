@@ -1,0 +1,15 @@
+test_capture_and_running_flow_share_one_window_and_stop (test_combined.CombinedTests.test_capture_and_running_flow_share_one_window_and_stop) ... ok
+test_capture_failure_preserves_sidecar_and_original_exception (test_combined.CombinedTests.test_capture_failure_preserves_sidecar_and_original_exception) ... ok
+test_capture_records_pressure_flow_and_database_identity (test_combined.CombinedTests.test_capture_records_pressure_flow_and_database_identity) ... ok
+test_close_during_capture_waits_for_camera_and_mfc (test_combined.CombinedTests.test_close_during_capture_waits_for_camera_and_mfc) ... ok
+test_demo_cannot_switch_to_hardware_after_worker (test_combined.CombinedTests.test_demo_cannot_switch_to_hardware_after_worker) ... ok
+test_demo_fault_selection_matches_engine (test_combined.CombinedTests.test_demo_fault_selection_matches_engine) ... ok
+test_no_automatic_connection_or_output_at_startup (test_combined.CombinedTests.test_no_automatic_connection_or_output_at_startup) ... ok
+test_settings_and_map_dialogs_open (test_combined.CombinedTests.test_settings_and_map_dialogs_open) ... ok
+test_stop_all_invalidates_queued_start (test_combined.CombinedTests.test_stop_all_invalidates_queued_start) ... ok
+test_telemetry_disk_error_is_reported (test_combined.CombinedTests.test_telemetry_disk_error_is_reported) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 13.437s
+
+OK

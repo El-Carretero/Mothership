@@ -1,0 +1,11 @@
+# Hardware API is installed from the Vimba X SDK wheel by install.bat.
+# All packages are installed into the application-local .venv only.
+# Freeze the Qt version used for release validation, including SDK coexistence.
+PySide6==6.8.3
+numpy>=2.1,<3
+scipy>=1.14,<2
+scikit-image>=0.25,<1
+matplotlib>=3.9,<3.11
+tifffile>=2024.9.20
+Pillow>=11,<13
+pyserial>=3.5,<4

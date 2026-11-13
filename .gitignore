@@ -1,0 +1,39 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local device configuration, credentials and acquired data
+.env
+.env.*
+!.env.example
+settings.json
+camera_settings.json
+runtime_settings.json
+demo_runtime_settings.json
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+sessions/
+experiments/
+trigger_check_output/
+DG_diagnostics/
+logs/
+*.log
+!validation/*.log
+
+# Generated packages and editor state
+dist/
+build/
+*.egg-info/
+*.zip
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
