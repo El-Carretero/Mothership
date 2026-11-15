@@ -1,0 +1,25 @@
+{
+  "date": "2026-11-15",
+  "feature": "standalone CPT live pressure display",
+  "display_interval_ms": 100,
+  "enabled_cpt_channels": 2,
+  "legacy_7900_zero": true,
+  "uses_cpt_reader_only": true,
+  "tests": {
+    "local_passed": 2,
+    "device_passed": 2,
+    "cases": [
+      "stale pressure is unavailable",
+      "only CPT readers open and close"
+    ]
+  },
+  "hardware": {
+    "both_channels_receiving": true,
+    "window_visible": true,
+    "qt_platform": "windows",
+    "graceful_close_and_restart_verified": true,
+    "left_running": true
+  },
+  "runtime_logging": "bounded diagnostic events and latest status only",
+  "control_engine_source_changed": false
+}

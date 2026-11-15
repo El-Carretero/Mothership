@@ -1,5 +1,11 @@
 # Mothership
 
+For a standalone live CPT pressure display, run `run_cpt_monitor.bat`. It refreshes
+the enabled CPT channels every 100 ms, marks stale values unavailable, and reuses
+the existing CPT initialization/parser with the operator-selected `79 00 = zero`
+interpretation. It never opens NEX/MFC, DG or camera devices. Close this display
+before using CPTs in the integrated application; both share the laboratory lock.
+
 Integrated gas control and dual-interferometry acquisition for the xLaPPLAs laboratory.
 
 This repository contains **Gas Interferometry Control v1.0.1**, combining **MFCPT 2.1.1** and **DG645 Manta Dual Acquisition 1.0.7** in one Qt application.
