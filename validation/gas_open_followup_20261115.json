@@ -1,0 +1,61 @@
+{
+  "date": "2026-11-15",
+  "gas_supply_opened_by_operator": true,
+  "laser_on": false,
+  "operator_heard_both_valves": true,
+  "operator_reports_front_panel_matches_nonzero_flow": true,
+  "valve_test": {
+    "pulse_width_ms": 100,
+    "valve2_after_valve1_ms": 2000,
+    "master_triggers": 1,
+    "dg_completed": true,
+    "original_dg_timing_restored": true,
+    "frames": {
+      "nomarski": 151,
+      "mach_zehnder": 151
+    },
+    "tiffs_verified": 302
+  },
+  "flow_test": {
+    "nonzero_output_trials_started": 0,
+    "blocked_by_existing_readiness": true,
+    "off_state_observed_range": {
+      "CH1": [
+        5.7,
+        7.8
+      ],
+      "CH2": [
+        4.4,
+        5.5
+      ]
+    },
+    "shutdown_error": "; CH1 output stop not confirmed; CH2 output stop not confirmed"
+  },
+  "cpt_replay": [
+    {
+      "channel": 1,
+      "rx_bytes": 31744,
+      "strict_samples": 0,
+      "status_7900_frames": 4190,
+      "offline_legacy_samples": 4190,
+      "offline_legacy_values": [
+        0
+      ],
+      "configuration_changed": false
+    },
+    {
+      "channel": 2,
+      "rx_bytes": 31789,
+      "strict_samples": 0,
+      "status_7900_frames": 4197,
+      "offline_legacy_samples": 4197,
+      "offline_legacy_values": [
+        0
+      ],
+      "configuration_changed": false
+    }
+  ],
+  "pressure_interlock_bypassed": false,
+  "zero_tolerance_changed": false,
+  "optical_analysis": "Not attempted: operator confirmed laser off"
+}
