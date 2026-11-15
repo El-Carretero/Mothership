@@ -2,7 +2,7 @@
 
 Integrated gas control and dual-interferometry acquisition for the xLaPPLAs laboratory.
 
-This repository contains **Gas Interferometry Control v1.0.0**, combining **MFCPT 2.1.1** and **DG645 Manta Dual Acquisition 1.0.7** in one Qt application.
+This repository contains **Gas Interferometry Control v1.0.1**, combining **MFCPT 2.1.1** and **DG645 Manta Dual Acquisition 1.0.7** in one Qt application.
 
 ## Capabilities
 
@@ -36,14 +36,20 @@ Existing MFCPT settings, maps, and sessions remain under `%LOCALAPPDATA%\MFCPT\l
 
 - [한국어 설치·사용 설명](README_KO.md)
 - [Validation results and limitations](VALIDATION.md)
+- [2026-11-15 real-hardware tests and unresolved items (한국어)](docs/HARDWARE_TEST_20261115_KO.md)
 - [DG645 / Manta operation and analysis](docs/Acquisition_1.0.7_KO.md)
 - [MFCPT device and control details](docs/MFCPT_2.1.1_KO.txt)
+
+The v1.0.1 **two-valve** wiring profile routes AB to Valve1, CD to Valve2, EF to Manta1 and GH to Manta2. Existing configurations retain the legacy profile; select the profile matching the physical cabling. Valve2 timing and voltage are independent.
+New configurations require entering the DG645 address; existing saved addresses are preserved.
 
 ## Verification
 
 ```bat
 Run_Tests.bat
 ```
+
+On 2026-11-15, v1.0.1 passed **218 regression tests with no skips** on the installed PC. Real DG645/two-Manta capture and cancellation also passed. Pressure validity, zero-flow confirmation and real-image phase/density analysis remain unresolved; see the hardware report above.
 
 The initial integration passed **190 checks**, with **18 skipped** because of missing Vimba dependencies or restricted localhost networking in the validation environment. Physical instruments were not used. The included demo smoke test covers simultaneous flow control, capture, phase/density analysis, history/export, stop confirmation, and shutdown.
 

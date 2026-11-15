@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 ROLES = ("nomarski", "mach_zehnder")
-ROLE_LABELS = {"nomarski": "Nomarski · CD", "mach_zehnder": "Mach–Zehnder · EF"}
+ROLE_LABELS = {"nomarski": "Manta1 · Nomarski", "mach_zehnder": "Manta2 · Mach–Zehnder"}
 
 def default_output_root() -> str:
     # User explicitly requested this directory, not Windows' localized display alias.
@@ -20,7 +20,9 @@ def default_config() -> dict:
                          nomarski_mode="ideal_reference_arm", shear_px=0)
     return {
         "backend": "hardware", "output_root": default_output_root(),
-        "dg": {"host": "169.254.162.187", "port": 5024,
+        "dg": {"host": "", "port": 5024, "wiring_profile": "legacy",
+               "valve2_delay_ms": 50.0, "valve2_width_ms": 100.0,
+               "valve2_amplitude_v": 5.0, "valve2_offset_v": 0.0,
                "camera_delay_ms": 0.0, "valve_delay_ms": 50.0,
                "valve_width_ms": 100.0, "camera_width_us": 20.0,
                "camera_amplitude_v": 5.0, "valve_amplitude_v": 5.0,

@@ -3,7 +3,8 @@
 SRS DG645 User Manual revision 1.1, pp. 27, 49-57, 60-61:
 https://www.thinksrs.com/downloads/pdfs/manuals/DG645m.pdf
 
-One event produces AB (valve), CD and EF (camera AcquisitionStart). Camera
+One event produces the outputs selected by the wiring profile. The two-valve
+profile uses AB/CD for valves and EF/GH for camera AcquisitionStart. Camera
 frame rate is deliberately absent here. T1 is instrument-derived; it is read
 and checked against the current cycle, never assigned or compared to an old T1.
 Output voltage settings are specified INTO 50 ohms, not open-circuit voltages.
@@ -45,6 +46,18 @@ OUTPUTS = {"T0": 0, "AB": 1, "CD": 2, "EF": 3, "GH": 4}
 MODE_VALUES = {"TSRC": 5, "BURM": 0, "ADVT": 0, "INHB": 0}
 ERROR_BITS = 0x3C
 
+WIRING_PROFILES = {
+    "legacy": {"AB": "valve", "CD": "camera", "EF": "camera"},
+    "dual_valve": {"AB": "valve", "CD": "valve2", "EF": "camera", "GH": "camera"},
+}
+
+
+def output_roles(timing):
+    profile = timing.get("wiring_profile", "legacy")
+    if profile not in WIRING_PROFILES:
+        raise DG645Error(f"Unknown DG wiring profile: {profile!r}")
+    return dict(WIRING_PROFILES[profile])
+
 
 def _number(value, name, lower=None, upper=None):
     try:
@@ -57,6 +70,36 @@ def _number(value, name, lower=None, upper=None):
         raise DG645Error(f"Invalid {name}: {value!r}; range {lower} to {upper}")
     return value
 
+
+def validate_timing(timing):
+    outputs = output_roles(timing)
+    values = {**DEFAULT_TIMING, **timing}
+    values = {k: _number(values[k], k) for k in DEFAULT_TIMING}
+    values["wiring_profile"] = timing.get("wiring_profile", "legacy")
+    if "valve2" in outputs.values():
+        for suffix in ("delay_ms", "width_ms", "amplitude_v", "offset_v"):
+            key = "valve2_" + suffix
+            values[key] = _number(timing.get(key, values["valve_" + suffix]), key)
+        _number(values["valve2_delay_ms"], "valve2 delay", 0, 1999999)
+        _number(values["valve2_width_ms"], "valve2 width", .000001, 1999999)
+    for name in ("camera_delay_ms", "valve_delay_ms"):
+        _number(values[name], name, 0, 1999999)
+    _number(values["valve_width_ms"], "valve_width_ms", 0.000001, 1999999)
+    _number(values["camera_width_us"], "camera_width_us", 6, 1e9)
+    for prefix in set(outputs.values()):
+        amp = _number(values[prefix + "_amplitude_v"], prefix + " amplitude", .5, 5)
+        off = _number(values[prefix + "_offset_v"], prefix + " offset", -2, 2)
+        if max(abs(off), abs(off + amp)) > 6:
+            raise DG645Error("DG645 absolute output level must not exceed 6 V")
+    delays = dict.fromkeys("ABCDEFGH", 0.0)
+    for pair, prefix in outputs.items():
+        start = values[prefix + "_delay_ms"] / 1000
+        width = (values["camera_width_us"] / 1e6 if prefix == "camera"
+                 else values[prefix + "_width_ms"] / 1000)
+        delays[pair[0]], delays[pair[1]] = start, start + width
+    if max(delays.values()) >= 2000 - 25e-9:
+        raise DG645Error("DG645 last edge must be below 2000 s")
+    return values, delays
 
 class DG645:
     """Serialized TCP client. Connect identifies only; configure never triggers.
@@ -351,30 +394,14 @@ class DG645:
 
     @staticmethod
     def _validate_timing(timing):
-        values = {**DEFAULT_TIMING, **timing}
-        values = {k: _number(values[k], k) for k in DEFAULT_TIMING}
-        for name in ("camera_delay_ms", "valve_delay_ms"):
-            _number(values[name], name, 0, 1999999)
-        _number(values["valve_width_ms"], "valve_width_ms", 0.000001, 1999999)
-        _number(values["camera_width_us"], "camera_width_us", 6, 1e9)
-        for prefix in ("camera", "valve"):
-            amp = _number(values[prefix + "_amplitude_v"], prefix + " amplitude", .5, 5)
-            off = _number(values[prefix + "_offset_v"], prefix + " offset", -2, 2)
-            if max(abs(off), abs(off + amp)) > 6:
-                raise DG645Error("DG645 absolute output level must not exceed 6 V")
-        a, c = values["valve_delay_ms"] / 1000, values["camera_delay_ms"] / 1000
-        delays = dict(A=a, B=a + values["valve_width_ms"] / 1000,
-                      C=c, D=c + values["camera_width_us"] / 1e6,
-                      E=c, F=c + values["camera_width_us"] / 1e6, G=0.0, H=0.0)
-        if max(delays.values()) >= 2000 - 25e-9:
-            raise DG645Error("DG645 last edge must be below 2000 s")
-        return values, delays
+        return validate_timing(timing)
 
     def configure(self, timing):
         """Set/read back timing without a trigger. All A-H are referenced to T0.
 
-        Unused GH edges are zeroed so old settings cannot extend the cycle.
-        T0 and GH are not intended as connected experiment outputs.
+        Legacy: AB valve, CD/EF cameras, GH disconnected.
+        dual_valve: AB Valve1, CD Valve2, EF Manta1, GH Manta2.
+        T0 is not an intended connected experiment output.
         """
         values, delays = self._validate_timing(timing)
         with self._lock:
@@ -390,17 +417,19 @@ class DG645:
             for ch, delay in delays.items():
                 self._checked(f"DLAY {CHANNELS[ch]},0,{delay:.12f}")
             expected_outputs = {}
-            for name, prefix in (("AB", "valve"), ("CD", "camera"), ("EF", "camera")):
+            outputs = output_roles(values)
+            for name, prefix in outputs.items():
                 idx = OUTPUTS[name]
                 amp, off = values[prefix + "_amplitude_v"], values[prefix + "_offset_v"]
                 for command in (f"LOFF {idx},0", f"LAMP {idx},{amp:.6f}",
                                 f"LOFF {idx},{off:.6f}", f"LPOL {idx},1"):
                     self._checked(command)
                 expected_outputs[name] = dict(amplitude_v=amp, offset_v=off, polarity=1)
-            # GH is unused and disconnected; set it low between its zero-width edges.
-            for command in ("LOFF 4,0", "LAMP 4,0.5", "LPOL 4,1"):
-                self._checked(command)
-            expected_outputs["GH"] = dict(amplitude_v=.5, offset_v=0., polarity=1)
+            if "GH" not in outputs:
+                # Only the legacy profile leaves GH disconnected.
+                for command in ("LOFF 4,0", "LAMP 4,0.5", "LPOL 4,1"):
+                    self._checked(command)
+                expected_outputs["GH"] = dict(amplitude_v=.5, offset_v=0., polarity=1)
             self._expected = dict(delays=delays, outputs=expected_outputs, timing=values)
             actual = self.snapshot()
             self._verify(actual)

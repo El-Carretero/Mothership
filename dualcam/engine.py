@@ -67,6 +67,13 @@ def build_plan(config: dict) -> dict:
             raise ValueError("Pixel format must be Mono8, Mono12 or Mono12Packed")
     acquisition = config.get("acquisition", {})
     dg = config.get("dg", {})
+    from .dg645 import DG645Error, validate_timing, output_roles
+    try:
+        validated_timing, dg_delays = validate_timing(dg)
+    except DG645Error as exc:
+        raise ValueError(str(exc)) from exc
+    wiring = output_roles(dg)
+    valve_prefixes = sorted({p for p in wiring.values() if p.startswith("valve")})
     for prefix in ("camera", "valve"):
         amplitude = _number(dg.get(prefix + "_amplitude_v", 5), prefix + " amplitude (V)", 0.5, 5)
         offset = _number(dg.get(prefix + "_offset_v", 0), prefix + " offset (V)", -2, 2)
@@ -83,7 +90,9 @@ def build_plan(config: dict) -> dict:
     camera_width_us = _number(dg.get("camera_width_us", 20), "Camera trigger width (us)", 6)
     # A conservative startup guard.  It is not a measurement of actual exposure latency.
     reference_guard_ms = 5.0
-    if valve_delay_ms < camera_delay_ms + exposure_us / 1000 + reference_guard_ms:
+    earliest_valve_ms = min(validated_timing[p + "_delay_ms"] for p in valve_prefixes)
+    latest_valve_ms = max(validated_timing[p + "_delay_ms"] for p in valve_prefixes)
+    if earliest_valve_ms < camera_delay_ms + exposure_us / 1000 + reference_guard_ms:
         raise ValueError("Valve delay must be at least camera delay + exposure + 5 ms, so the first frame is a vacuum reference")
     if mode == "single":
         after_valve_ms = _number(acquisition.get("single_measure_delay_ms", 20), "Measurement delay after valve (ms)", 0)
@@ -103,12 +112,9 @@ def build_plan(config: dict) -> dict:
     if count > 601:
         raise ValueError("The maximum capture is 600 measurement frames plus one reference per camera")
     final_exposure_end_s = camera_delay_ms / 1000 + measurements / fps + exposure_us / 1e6
-    if final_exposure_end_s <= valve_delay_ms / 1000:
+    if final_exposure_end_s <= latest_valve_ms / 1000:
         raise ValueError("All images would be taken before the valve trigger; extend recording or reduce valve delay")
-    scheduled_end_s = max(
-        (valve_delay_ms + valve_width_ms) / 1000,
-        camera_delay_ms / 1000 + camera_width_us / 1e6,
-    )
+    scheduled_end_s = max(dg_delays.values())
     return {
         "backend": backend,
         "mode": mode,
@@ -119,6 +125,8 @@ def build_plan(config: dict) -> dict:
         "total_frames": count * 2,
         "reference_index": 0,
         "reference_guard_ms": reference_guard_ms,
+        "earliest_valve_s": earliest_valve_ms / 1000,
+        "dg_wiring": wiring,
         "reference_state": "vacuum (operator-specified)",
         "camera_delay_s": camera_delay_ms / 1000,
         "first_measurement_s": camera_delay_ms / 1000 + 1 / fps,
@@ -283,14 +291,14 @@ def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Ev
             from .cameras import MantaPair
             from .dg645 import DG645
 
-            dg = DG645(config.get("dg", {}).get("host", "169.254.162.187"),
+            dg = DG645(config.get("dg", {}).get("host", ""),
                        int(config.get("dg", {}).get("port", 5024)))
             dg.connect()
             # Configuration/readback must complete before any pulse is allowed.
             dg_info = dg.configure(config["dg"])
             experiment.manifest["dg_info"] = dg_info
             _emit(emit, "state", message="DG 설정 확인 완료 · 카메라 준비 중 · 아직 펄스 없음")
-            _emit(emit, "log", message="DG 설정/읽기값 확인 완료. 배선: AB=밸브, CD=Nomarski, EF=Mach–Zehnder. 아직 *TRG 전송 없음.")
+            _emit(emit, "log", message=f"DG 설정/읽기값 확인 완료. 배선: {plan['dg_wiring']}. 아직 *TRG 전송 없음.")
             pair = MantaPair(config["cameras"], plan["effective_fps"], plan["frame_count_per_camera"])
             pair.__enter__()
             experiment.manifest["camera_info"] = pair.info
@@ -312,7 +320,7 @@ def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Ev
             if camera_info:
                 actual_reference_end = plan["camera_delay_s"] + max(
                     info["exposure_us"] for info in camera_info.values()) / 1e6
-                if config["dg"]["valve_delay_ms"] / 1000 < actual_reference_end + plan["reference_guard_ms"] / 1000:
+                if plan["earliest_valve_s"] < actual_reference_end + plan["reference_guard_ms"] / 1000:
                     raise CaptureError("Actual camera exposure readback violates the vacuum-reference timing guard", path)
                 plan["final_exposure_end_s"] = max(
                     plan["camera_delay_s"] + plan["measurement_count_per_camera"] / info["fps"]
@@ -375,7 +383,7 @@ def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Ev
                     experiment.manifest["dg_trigger"] = trigger_result
                 experiment.record_event({"type": "trigger_sent", "count": 1})
                 experiment.manifest["status"] = "capturing"
-                _emit(emit, "log", message="DG *TRG 1회 전송 및 응답 확인. AB 밸브 펄스 예약됨; 원본 수신 중.")
+                _emit(emit, "log", message="DG *TRG 1회 전송 및 응답 확인. 선택한 배선의 밸브 펄스 예약됨; 원본 수신 중.")
                 _emit(emit, "state", message="DG 시작 명령 전송 완료 · 원본 수신 중")
                 deadline = fired_at + plan["final_exposure_end_s"] + 8.0
                 if cancel.is_set():

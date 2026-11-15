@@ -23,7 +23,7 @@ def main(argv=None):
     from integrated.window import MainWindow
     application = QApplication(sys.argv[:1])
     application.setApplicationName("Gas Interferometry Control")
-    application.setApplicationVersion("1.0.0")
+    application.setApplicationVersion("1.0.1")
     root = args.data_dir or core.user_data_dir() / ("demo" if args.demo else "laboratory")
     root.mkdir(parents=True, exist_ok=True)
     lock = engine = None

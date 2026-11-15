@@ -210,8 +210,8 @@ class MainWindow(QMainWindow):
         self.backend.currentIndexChanged.connect(self.update_plan_label)
         titlebar.addWidget(self.backend)
         layout.addLayout(titlebar)
-        layout.addWidget(note("DG645 1회 시작 → CD/EF 동시 AcquisitionStart → 카메라 내부 FPS로 유한 촬영. 후속 프레임의 정밀 동시는 보장되지 않습니다.", True))
-        layout.addWidget(note("현재 배선: AB → 밸브 드라이버 | CD → Nomarski | EF → Mach–Zehnder", True))
+        layout.addWidget(note("DG645 1회 시작 → 두 카메라 AcquisitionStart → 내부 FPS로 유한 촬영. 후속 프레임의 정밀 동시는 보장되지 않습니다.", True))
+        layout.addWidget(note("DG / 촬영 탭에서 실제 배선 프로필을 확인하세요. Manta1=Nomarski, Manta2=Mach–Zehnder 역할입니다.", True))
         split = QSplitter(Qt.Orientation.Horizontal)
         layout.addWidget(split, 1)
         controls = QWidget()
@@ -352,6 +352,15 @@ class MainWindow(QMainWindow):
         form = QFormLayout()
         form.addRow("DG645 IP", self.host)
         form.addRow("TCP 포트", self.port)
+        self.wiring_profile = combo([
+            ("기존: AB=밸브 · CD=Manta1 · EF=Manta2 · GH=미사용", "legacy"),
+            ("2밸브: AB=Valve1 · CD=Valve2 · EF=Manta1 · GH=Manta2", "dual_valve"),
+        ], dg.get("wiring_profile", "legacy"))
+        self.wiring_profile.setMinimumContentsLength(18)
+        self.wiring_profile.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.wiring_profile.setToolTip("legacy: AB=Valve1, CD=Manta1, EF=Manta2\ndual_valve: AB=Valve1, CD=Valve2, EF=Manta1, GH=Manta2")
+        form.addRow("출력 배선", self.wiring_profile)
+        self.wiring_profile.currentIndexChanged.connect(self.update_plan_label)
         layout.addLayout(form)
         check = QPushButton("DG 연결 확인 (트리거 없음)")
         check.clicked.connect(self.check_dg)
@@ -359,15 +368,18 @@ class MainWindow(QMainWindow):
         self.dg_test_button = QPushButton("DG 1회 출력 시험 (밸브 동작)")
         self.dg_test_button.clicked.connect(self.test_dg_output)
         layout.addWidget(self.dg_test_button)
-        layout.addWidget(note("출력 시험은 카메라 준비 없이 현재 설정의 AB/CD/EF를 1회 출력합니다. 실제 밸브를 구동하며 영상은 촬영하지 않습니다.", True))
+        layout.addWidget(note("출력 시험은 선택한 배선 프로필의 밸브·카메라 출력을 1회 구동합니다. 실제 밸브가 동작하며 영상은 촬영하지 않습니다.", True))
         form = QFormLayout()
         definitions = [
-            ("camera_delay_ms", "CD/EF 시작 지연", 0, 1e6, 3, " ms"),
-            ("camera_width_us", "CD/EF 펄스폭", 6, 1e6, 3, " µs"),
-            ("valve_delay_ms", "AB 밸브 지연", 0, 1e6, 3, " ms"),
-            ("valve_width_ms", "AB 밸브 펄스폭", .001, 1e6, 3, " ms"),
-            ("camera_amplitude_v", "CD/EF 진폭", .5, 5, 2, " V"),
-            ("valve_amplitude_v", "AB 진폭", .5, 5, 2, " V"),
+            ("camera_delay_ms", "두 카메라 시작 지연", 0, 1e6, 3, " ms"),
+            ("camera_width_us", "두 카메라 펄스폭", 6, 1e6, 3, " µs"),
+            ("valve_delay_ms", "Valve1 / AB 지연", 0, 1e6, 3, " ms"),
+            ("valve_width_ms", "Valve1 / AB 펄스폭", .001, 1e6, 3, " ms"),
+            ("valve2_delay_ms", "Valve2 / CD 지연 (2밸브)", 0, 1e6, 3, " ms"),
+            ("valve2_width_ms", "Valve2 / CD 펄스폭 (2밸브)", .001, 1e6, 3, " ms"),
+            ("camera_amplitude_v", "두 카메라 진폭", .5, 5, 2, " V"),
+            ("valve_amplitude_v", "Valve1 / AB 진폭", .5, 5, 2, " V"),
+            ("valve2_amplitude_v", "Valve2 / CD 진폭 (2밸브)", .5, 5, 2, " V"),
         ]
         for key, label, low, high, digits, suffix in definitions:
             widget = number(dg[key], low, high, digits, suffix)
@@ -375,7 +387,7 @@ class MainWindow(QMainWindow):
             widget.valueChanged.connect(self.update_plan_label)
             form.addRow(label, widget)
         layout.addLayout(form)
-        layout.addWidget(note("지연 기준: T0. AB는 실험당 1회. 출력 offset = 0 V. DG 진폭은 50 Ω 부하 기준이며 실제 카메라 입력 전압을 확인하세요."))
+        layout.addWidget(note("지연 기준: T0. 각 밸브는 실험당 1회. 출력 offset = 0 V. DG 진폭은 50 Ω 부하 기준이며 실제 입력 전압을 확인하세요."))
         acquisition = self.config["acquisition"]
         form = QFormLayout()
         self.mode = combo([("Continuous", "continuous"), ("Single shot", "single")], acquisition["mode"])
@@ -388,7 +400,7 @@ class MainWindow(QMainWindow):
             form.addRow(label, widget)
         layout.addLayout(form)
         layout.addWidget(self.auto_analyze)
-        layout.addWidget(note("첫 프레임은 밸브 열기 전 진공 Ref입니다. Single은 Ref 1장 + 측정 1장입니다. 중지를 눌러도 이미 예약된 AB 펄스는 완료됩니다.", True))
+        layout.addWidget(note("첫 프레임은 밸브 열기 전 Ref입니다. 진공 상태는 별도 확인이 필요합니다. Single은 Ref 1장 + 측정 1장입니다. 중지를 눌러도 이미 예약된 밸브 펄스는 완료됩니다.", True))
         self.mode.currentIndexChanged.connect(self.update_plan_label)
         for widget in (self.fps, self.duration, self.single_delay):
             widget.valueChanged.connect(self.update_plan_label)
@@ -490,7 +502,8 @@ class MainWindow(QMainWindow):
         config["backend"] = self.backend.currentData()
         config["output_root"] = self.output.text().strip()
         config["dg"].update({key: w.value() for key, w in self.dg_fields.items()})
-        config["dg"].update(host=self.host.text().strip(), port=self.port.value(), camera_offset_v=0, valve_offset_v=0)
+        config["dg"].update(host=self.host.text().strip(), port=self.port.value(), camera_offset_v=0, valve_offset_v=0, valve2_offset_v=0,
+                            wiring_profile=self.wiring_profile.currentData())
         config["acquisition"].update(mode=self.mode.currentData(), fps=self.fps.value(), duration_s=self.duration.value(),
             single_measure_delay_ms=self.single_delay.value(), auto_analyze=self.auto_analyze.isChecked(), file_format=self.file_format.currentData())
         config["cameras"] = []
@@ -524,13 +537,16 @@ class MainWindow(QMainWindow):
         self.fps.setEnabled(not single)
         self.duration.setEnabled(not single)
         self.single_delay.setEnabled(single)
+        for key, widget in self.dg_fields.items():
+            if key.startswith("valve2_"):
+                widget.setEnabled(self.wiring_profile.currentData() == "dual_valve")
         from .engine import build_plan
         try:
             config = self.collect_config()
             # Preview timing even before real camera IDs have been selected.
             config["backend"] = "demo"
             plan = build_plan(config)
-            self.plan_label.setText(f"카메라당 Ref 1 + 측정 {plan['measurement_count_per_camera']}장\n실효 FPS {plan['effective_fps']:.4g} Hz · AB 1회")
+            self.plan_label.setText(f"카메라당 Ref 1 + 측정 {plan['measurement_count_per_camera']}장\n실효 FPS {plan['effective_fps']:.4g} Hz · {self.wiring_profile.currentText()}")
         except Exception as exc:
             self.plan_label.setText(f"설정 확인: {exc}")
 
@@ -591,7 +607,7 @@ class MainWindow(QMainWindow):
             self.worker.cancel.set()
             self.stop_button.setEnabled(False)
             self.activity.setText("중지 처리 중 · 예약된 DG 펄스 완료 대기")
-            self.log("중지 요청: 이미 시작된 AB 출력은 취소되지 않습니다.")
+            self.log("중지 요청: 이미 시작된 밸브 출력은 취소되지 않습니다.")
 
     def worker_finished(self):
         worker = self.worker
@@ -600,7 +616,9 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
         self.set_busy(False)
         self.refresh_experiment(force=True)
-        if self.shot_number.value() == 0 and 1 in self.indices:
+        # Live-follow may have reached any frame before the worker finishes.
+        # Always open the first measurement afterwards unless the user browsed manually.
+        if (self.follow_latest.isChecked() or self.shot_number.value() == 0) and 1 in self.indices:
             self.slider.setValue(self.indices.index(1))
         self.activity.setText("대기 · 로그 및 실험 상태 확인")
 
@@ -634,7 +652,7 @@ class MainWindow(QMainWindow):
                     widget.addItem(str(camera["id"]))
                     widget.setItemData(widget.count() - 1, f"{camera.get('model', '')} · {camera.get('serial', '')}", Qt.ItemDataRole.ToolTipRole)
                 widget.setCurrentText(current)
-            self.log(f"선택 가능한 카메라 {len(selectable)}대 · 시뮬레이터/다른 모델 {len(event['items'])-len(selectable)}대 제외. CD/EF ID를 각각 지정하세요.")
+            self.log(f"선택 가능한 카메라 {len(selectable)}대 · 시뮬레이터/다른 모델 {len(event['items'])-len(selectable)}대 제외. Manta1/Manta2 ID를 각각 지정하세요.")
             for camera in selectable:
                 self.log(f"{camera['id']} · {camera.get('model', '')} · serial {camera.get('serial', '')}")
             for camera in event["items"]:

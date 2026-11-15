@@ -30,7 +30,7 @@ class CaptureJournal:
         self.writer = csv.DictWriter(self.file, fieldnames=FIELDS, extrasaction="ignore")
         self.writer.writeheader()
         self.metadata = {
-            "schema": 1, "application": "Gas Interferometry Control 1.0.0",
+            "schema": 1, "application": "Gas Interferometry Control 1.0.1",
             "mfcpt_version": "2.1.1", "acquisition_version": "1.0.7",
             "demo": engine.demo, "session_database": str(engine.store.db_path.resolve()),
             "started_wall": self.start, "sampling_interval_s": interval,

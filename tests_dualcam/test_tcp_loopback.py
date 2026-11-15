@@ -32,7 +32,15 @@ def tcp_instrument(disconnect=False):
                     connection.sendall(part)
                 line = bytearray()
                 control = 0
-                while data := connection.recv(4096):
+                while True:
+                    try:
+                        data = connection.recv(4096)
+                    except (ConnectionResetError, ConnectionAbortedError):
+                        # Windows may report a peer close as WSAECONNABORTED
+                        # instead of EOF. Errors while sending still fail.
+                        break
+                    if not data:
+                        break
                     for byte in data:
                         if control:
                             control -= 1

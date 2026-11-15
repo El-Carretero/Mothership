@@ -44,11 +44,11 @@ class MainWindow(QMainWindow):
         self.closing = False
         self.shutdown_requested = False
         self.shutdown_warning_shown = False
-        self.setWindowTitle("Gas Interferometry Control v1.0.0 · " + ("DEMO" if engine.demo else "실제 장비"))
+        self.setWindowTitle("Gas Interferometry Control v1.0.1 · " + ("DEMO" if engine.demo else "실제 장비"))
         self.resize(1560, 1080)
         root = QWidget(); self.setCentralWidget(root); layout = QVBoxLayout(root)
         bar = QHBoxLayout()
-        title = QLabel("GAS CONTROL + DUAL INTERFEROMETRY  |  v1.0.0")
+        title = QLabel("GAS CONTROL + DUAL INTERFEROMETRY  |  v1.0.1")
         title.setStyleSheet("font-weight:bold;padding-right:12px")
         bar.addWidget(title)
         mode = QLabel("DEMO · 모의 장비" if engine.demo else "실제 장비")

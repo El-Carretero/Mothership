@@ -1,0 +1,153 @@
+{
+  "date": "2026-11-15",
+  "release": "1.0.1",
+  "python": "3.13.9",
+  "software_regression": {
+    "suites": [
+      {
+        "name": "MFCPT",
+        "tests": 72,
+        "seconds": 51.966,
+        "result": "OK"
+      },
+      {
+        "name": "DG645/Manta",
+        "tests": 136,
+        "seconds": 67.102,
+        "result": "OK"
+      },
+      {
+        "name": "Integrated",
+        "tests": 10,
+        "seconds": 14.031,
+        "result": "OK"
+      }
+    ],
+    "total_tests": 218,
+    "skipped": 0,
+    "failed": 0,
+    "log_sha256": "1c9af88a1455baa21f95dad414dd2bdbdc22ab54b81ab25508857e4fb00e2032"
+  },
+  "hardware": {
+    "wiring": {
+      "AB": "Valve1",
+      "CD": "Valve2",
+      "EF": "Manta1",
+      "GH": "Manta2"
+    },
+    "status": "camera_dg_tests_passed",
+    "runs": [
+      {
+        "test": "single",
+        "status": "complete",
+        "frames": {
+          "nomarski": 2,
+          "mach_zehnder": 2
+        },
+        "reference_valid": true,
+        "trigger_count": 1,
+        "saved_tiffs_verified": 4,
+        "telemetry_rows": 468
+      },
+      {
+        "test": "continuous_1s",
+        "status": "complete",
+        "frames": {
+          "nomarski": 51,
+          "mach_zehnder": 51
+        },
+        "reference_valid": true,
+        "trigger_count": 1,
+        "saved_tiffs_verified": 102,
+        "telemetry_rows": 495
+      },
+      {
+        "test": "continuous_5s",
+        "status": "complete",
+        "frames": {
+          "nomarski": 251,
+          "mach_zehnder": 251
+        },
+        "reference_valid": true,
+        "trigger_count": 1,
+        "saved_tiffs_verified": 502,
+        "telemetry_rows": 603
+      },
+      {
+        "test": "stop_during_capture",
+        "status": "cancelled",
+        "frames": {
+          "nomarski": 15,
+          "mach_zehnder": 15
+        },
+        "reference_valid": false,
+        "trigger_count": 1,
+        "saved_tiffs_verified": 30,
+        "telemetry_rows": 471
+      }
+    ],
+    "nonzero_flow_setpoints_sent": 0,
+    "pressure_legacy_compatibility_enabled": false,
+    "pressure_shutdown_error": "; CH1 output stop not confirmed; CH2 output stop not confirmed",
+    "final_pressure_flow": {
+      "1": {
+        "pressure": null,
+        "flow_actual": 6,
+        "flow_commanded": 0,
+        "flow_acknowledged": 0,
+        "stop_confirmed": false
+      },
+      "2": {
+        "pressure": null,
+        "flow_actual": 5,
+        "flow_commanded": 0,
+        "flow_acknowledged": 0,
+        "stop_confirmed": false
+      }
+    }
+  },
+  "offline_review": {
+    "test": "offline analysis and real-data GUI review",
+    "device_connections_opened": 0,
+    "analysis": {
+      "analysis_status": "completed_with_errors",
+      "analysis_error_count": 2,
+      "analysis_processed_count": 2
+    },
+    "analysis_rows": [
+      {
+        "role": "mach_zehnder",
+        "index": 1,
+        "analysis_status": "failed",
+        "analysis_error": "No reliable reference fringe carrier was found. Check reference/FFT carrier settings.",
+        "analysis_warnings": null,
+        "density_status": null
+      },
+      {
+        "role": "nomarski",
+        "index": 1,
+        "analysis_status": "failed",
+        "analysis_error": "No reliable reference fringe carrier was found. Check reference/FFT carrier settings.",
+        "analysis_warnings": null,
+        "density_status": null
+      }
+    ],
+    "gui": {
+      "profile": "dual_valve",
+      "displayed_shot": 10,
+      "indices": 251,
+      "raw_panes": {
+        "nomarski": true,
+        "mach_zehnder": true
+      },
+      "clean_close": true
+    }
+  },
+  "limitations": [
+    "Pressure measurement not validated: 79 00 status excluded by original 2.1.1 default.",
+    "Flow zero not confirmed despite OFF and zero-setting ACK.",
+    "No reliable fringe carrier: physical phase/density validation blocked.",
+    "Valve mechanics, physical pressure/flow pairing and per-frame camera synchronization unverified."
+  ],
+  "redaction": "Equipment identifiers, network addresses, serial port assignments, local paths and exact event timestamps are omitted. Complete evidence is retained on the experiment PC."
+}

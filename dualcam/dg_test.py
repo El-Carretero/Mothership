@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 import traceback
 
-from .dg645 import DG645
+from .dg645 import DG645, output_roles
 from .storage import atomic_json
 
 
@@ -29,10 +29,10 @@ def run_dg_output_test(config, emit, cancel):
     path = folder / (datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '_DG_output_test.json')
     result = {'test': 'explicit_single_DG_output_cycle', 'status': 'preparing',
               'camera_acquisition': False, 'physical_valve_motion_verified': False,
-              'wiring': {'AB': 'valve_driver', 'CD': 'nomarski', 'EF': 'mach_zehnder'},
+              'wiring': output_roles(timing),
               'timing_requested': timing, 'automatic_retries': 0}
     atomic_json(path, result)  # A write failure here must prevent firing.
-    dg = DG645(timing.get('host', '169.254.162.187'), int(timing.get('port', 5024)))
+    dg = DG645(timing.get('host', ''), int(timing.get('port', 5024)))
     original_error = None
     try:
         result['identity'] = dg.connect()
@@ -42,9 +42,9 @@ def run_dg_output_test(config, emit, cancel):
         def before_trigger():
             if cancel.is_set():
                 raise _Cancelled()
-        emit({'type': 'state', 'message': 'DG 단독 시험 · AB/CD/EF 1회 출력 준비'})
+        emit({'type': 'state', 'message': f"DG 단독 시험 · {output_roles(timing)} 1회 출력 준비"})
         result['trigger'] = dg.fire_once(before_trigger=before_trigger)
-        emit({'type': 'log', 'message': 'DG 단독 시험: *TRG 1회 전송 및 응답 확인. AB 밸브 펄스가 예약되었습니다.'})
+        emit({'type': 'log', 'message': 'DG 단독 시험: *TRG 1회 전송 및 응답 확인. 선택한 프로필의 밸브 펄스가 예약되었습니다.'})
         result['completion'] = dg.wait_idle(result['settings']['cycle_duration_s'] + 5, stop_event=cancel)
         result['status'] = 'instrument_cycle_completed'
     except _Cancelled:

@@ -28,7 +28,7 @@ def main(argv=None):
     p.add_argument('--fps', type=float, default=50)
     p.add_argument('--frames', type=int, default=5)
     p.add_argument('--exposure-us', type=float, default=35)
-    p.add_argument('--camera-id', action='append', help='Specify twice, in CD then EF order')
+    p.add_argument('--camera-id', action='append', help='Specify twice, Manta1 then Manta2 (outputs depend on the selected DG wiring profile)')
     p.add_argument('--output', type=Path, default=Path(__file__).resolve().parents[1]/'trigger_check_output')
     args = p.parse_args(argv)
     if not 1 <= args.fps <= 60 or not 1 <= args.frames <= 100 or not 0 < args.exposure_us <= 1e6:
