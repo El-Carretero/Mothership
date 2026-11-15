@@ -1,5 +1,8 @@
 """Regression tests for output lifecycle, recording and empirical protocol limits."""
 import dataclasses
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 from concurrent.futures import Future
 import importlib.util
 from pathlib import Path
@@ -61,6 +64,26 @@ class CoreRegressionTests(unittest.TestCase):
         self.engines.append(engine)
         return engine
 
+    def test_pressure_limited_map_is_not_reported_as_completed_scan(self):
+        cfg = dataclasses.replace(app.ChannelConfig(), scan_step=20, scan_max_flow=60).validate()
+        scan = app.ScanState(cfg)
+        scan.points = [{"flow": f, "pressure_mbar": p, "stable": True}
+                       for f, p in ((0, 10), (20, 20), (40, 30))]
+        scan.finished = True
+        engine = object.__new__(app.Engine)
+        engine.store = MemoryStore(self.root)
+        engine.maps = app.MapRepository(self.root)
+        engine.demo = True
+        engine.event = Mock()
+        engine._halt = Mock()
+        rt = SimpleNamespace(cfg=cfg, scan=scan, mapping=None)
+        engine._finish_scan(rt)
+        self.assertEqual(len(rt.mapping.points), 3)
+        self.assertIn("pressure limit; 3/4 points; partial map saved", engine._halt.call_args.args[1])
+        saved = json.loads(next(engine.store.directory.glob('scan_ch1_*.json')).read_text(encoding='utf-8'))
+        self.assertFalse(saved['completed'])
+        self.assertEqual(saved['stop_reason'], 'pressure_limit')
+
     def test_unknown_cpt_zero_status_does_not_refresh_pressure(self):
         parser = app.CPTParser(app.ChannelConfig(), required_run=1)
         frame = bytes.fromhex('79 00 00 00 00 00')
@@ -87,6 +110,27 @@ class CoreRegressionTests(unittest.TestCase):
     def test_scan_rejects_tiny_step_before_building_huge_grid(self):
         cfg = dataclasses.replace(app.ChannelConfig(), scan_step=1e-12)
         with self.assertRaises(app.ValidationError): app.ScanState(cfg)
+
+    def test_scan_starts_at_requested_flow_and_includes_endpoint(self):
+        cfg = dataclasses.replace(app.ChannelConfig(), scan_min_flow=150, scan_step=50, scan_max_flow=1000).validate()
+        scan = app.ScanState(cfg)
+        self.assertEqual(scan.grid, list(range(150, 1001, 50)))
+        self.assertEqual(scan.desired, 150)
+        self.assertEqual(app.ScanState(dataclasses.replace(cfg, scan_max_flow=975)).grid[-2:], [950, 975])
+
+    def test_scan_rejects_invalid_start_flow(self):
+        for start in (-1, 1000, 1001):
+            with self.subTest(start=start), self.assertRaises(app.ValidationError):
+                dataclasses.replace(app.ChannelConfig(), scan_min_flow=start).validate()
+
+    def test_first_scan_ramp_deadline_accounts_for_nonzero_start(self):
+        cfg = dataclasses.replace(app.ChannelConfig(), scan_min_flow=150, scan_step=50, slew_per_second=1).validate()
+        scan = app.ScanState(cfg)
+        p = app.PressureSample(1, 100., 10., 0.)
+        self.assertEqual(scan.update(p, 0., None, 10.), 'ramping')
+        self.assertEqual(scan.update(p, 0., None, 130.), 'ramping')
+        with self.assertRaisesRegex(app.ControlError, 'deadline'):
+            scan.update(p, 0., None, 216.)
 
     def test_scan_unacknowledged_ramp_has_deadline(self):
         scan = app.ScanState(app.ChannelConfig())

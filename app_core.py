@@ -206,6 +206,7 @@ class ChannelConfig:
     trim_limit: float = 50.0
     lock_error: float = 0.35
     release_error: float = 0.8
+    scan_min_flow: float = 0.0
     scan_step: float = 20.0
     scan_max_flow: float = 1000.0
     scan_max_pressure: float = 900.0
@@ -244,6 +245,8 @@ class ChannelConfig:
             raise ValidationError("Scan pressure limit must not exceed pressure trip limit")
         if not 0 < self.scan_max_flow <= self.flow_max:
             raise ValidationError("Scan flow limit must be within MFC range")
+        if not 0 <= self.scan_min_flow < self.scan_max_flow:
+            raise ValidationError("Require 0 <= scan minimum flow < scan maximum flow")
         if self.scan_timeout < self.scan_dwell + self.scan_hold:
             raise ValidationError("Scan timeout must cover dwell and stable hold")
         if not 0 <= self.deadband <= self.lock_error < self.release_error:
@@ -958,9 +961,9 @@ class PressureController:
 class ScanState:
     def __init__(self, cfg):
         self.cfg = cfg
-        steps = math.ceil(cfg.scan_max_flow / cfg.scan_step)
+        steps = math.ceil((cfg.scan_max_flow - cfg.scan_min_flow) / cfg.scan_step)
         if steps + 1 > 2000: raise ValidationError("Scan grid too large; increase flow step")
-        self.grid = [min(i * cfg.scan_step, cfg.scan_max_flow) for i in range(steps + 1)]
+        self.grid = [min(cfg.scan_min_flow + i * cfg.scan_step, cfg.scan_max_flow) for i in range(steps + 1)]
         self.index = 0; self.points = []; self.entered = None; self.stable_since = None
         self.point_started = None
         self.history = deque(maxlen=20000); self.finished = False
@@ -970,7 +973,8 @@ class ScanState:
         cfg = self.cfg
         if self.point_started is None: self.point_started = now
         # Include the output ramp and ACK/flow tracking in a bounded stage.
-        ramp_allowance = cfg.scan_step / cfg.slew_per_second + 2 * cfg.flow_response_timeout
+        ramp_distance = self.grid[0] if self.index == 0 else self.grid[self.index] - self.grid[self.index - 1]
+        ramp_allowance = ramp_distance / cfg.slew_per_second + 2 * cfg.flow_response_timeout
         if now - self.point_started > max(cfg.scan_timeout, ramp_allowance) + cfg.scan_timeout:
             raise ControlError("Scan step exceeded its ramp/stabilization deadline; scan stopped")
         if p.value >= cfg.scan_max_pressure:
@@ -1362,7 +1366,10 @@ class Engine:
 
     def _finish_scan(self, rt):
         scan = rt.scan
-        details = {"points": scan.points, "grid": scan.grid, "finished_utc": datetime.now(timezone.utc).isoformat()}
+        completed = len(scan.points) == len(scan.grid)
+        details = {"points": scan.points, "grid": scan.grid, "completed": completed,
+                   "stop_reason": "completed" if completed else "pressure_limit",
+                   "finished_utc": datetime.now(timezone.utc).isoformat()}
         try:
             atomic_json(self.store.directory / f"scan_ch{rt.cfg.index}_{uuid.uuid4().hex[:6]}.json", details)
             mapping = EquilibriumMap.build(scan.points, rt.cfg, self.demo)
@@ -1376,7 +1383,8 @@ class Engine:
                 self.event("WARNING", rt.cfg.index, f"Map saved as JSON; auxiliary CSV failed: {e}")
             self.store.put("map_figure", (str(path.with_suffix(".png")), mapping.points, rt.cfg.flow_unit))
             self.event("INFO", rt.cfg.index, "Validated map saved; control will remain stopped", {"path": str(path)})
-            reason = "AutoScan complete; map saved"
+            reason = ("AutoScan complete; map saved" if completed else
+                      f"AutoScan stopped at pressure limit; {len(scan.points)}/{len(scan.grid)} points; partial map saved")
         except Exception as e:
             reason = f"AutoScan map rejected: {e}; previous map preserved"
             self.event("ERROR", rt.cfg.index, reason)
@@ -2072,7 +2080,7 @@ def run_gui(engine):
 
         def start_scan(self):
             cfg = engine.configs[self.current - 1]
-            if messagebox.askokcancel("AutoScan", f"CH{self.current}: sweep 0 to {cfg.scan_max_flow:g} {cfg.flow_unit}\n"
+            if messagebox.askokcancel("AutoScan", f"CH{self.current}: sweep {cfg.scan_min_flow:g} to {cfg.scan_max_flow:g} {cfg.flow_unit}\n"
                     f"Step {cfg.scan_step:g}; stop at {cfg.scan_max_pressure:g} mbar.\n"
                     "Output is stopped after completion or failure. Start control explicitly afterwards.", parent=self):
                 self.send("scan", self.current)
@@ -2125,7 +2133,7 @@ def run_gui(engine):
                     ("filter_tau", "Pressure filter time constant (s)"), ("trim_limit", "Maximum PI trim (flow unit)"),
                     ("lock_error", "Freeze band ± (mbar; chart shading)"), ("release_error", "Release error (mbar)"),
                     ("flow_tolerance", "Allowed flow tracking error"), ("zero_tolerance", "Zero-flow tolerance"),
-                    ("scan_step", "Scan flow step"), ("scan_max_flow", "Scan maximum flow"), ("scan_max_pressure", "Scan maximum pressure"),
+                    ("scan_min_flow", "Scan minimum flow"), ("scan_step", "Scan flow step"), ("scan_max_flow", "Scan maximum flow"), ("scan_max_pressure", "Scan maximum pressure"),
                     ("scan_dwell", "Minimum dwell (s)"), ("scan_timeout", "Point timeout (s)"),
                     ("scan_window", "Stability observation window (s)"), ("scan_hold", "Stable hold duration (s)"),
                     ("scan_std", "Maximum scan standard deviation (mbar)"), ("scan_slope", "Maximum scan drift (mbar/s)"),

@@ -1,4 +1,4 @@
-"""Qt front end for the unchanged MFCPT 2.1.1 control engine."""
+"""Qt front end for the MFCPT-derived control engine."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -148,7 +148,7 @@ class PressurePanel(QWidget):
 
     def start_scan(self):
         cfg = self.engine.configs[self.current - 1]
-        if QMessageBox.question(self, "AutoScan", f"CH{self.current}: 0 → {cfg.scan_max_flow:g} {cfg.flow_unit}\n"
+        if QMessageBox.question(self, "AutoScan", f"CH{self.current}: {cfg.scan_min_flow:g} → {cfg.scan_max_flow:g} {cfg.flow_unit}\n"
                 f"Step {cfg.scan_step:g}, 압력 상한 {cfg.scan_max_pressure:g}\n완료·중단 시 출력이 정지합니다. 시작할까요?") == QMessageBox.StandardButton.Yes:
             self.send("scan", self.current)
 
@@ -232,7 +232,7 @@ class PressurePanel(QWidget):
         inventory = core.serial_ports(); fields = {}
         groups = {
             "장비": "enabled name cpt_port nex_port mfc_channel flow_unit flow_max setup_tag high_pressure_limit stale_seconds poll_interval slew_per_second flow_response_timeout",
-            "제어 / AutoScan": "kp ki filter_tau deadband trim_limit lock_error release_error flow_tolerance zero_tolerance scan_step scan_max_flow scan_max_pressure scan_dwell scan_timeout scan_window scan_hold scan_std scan_slope scan_mean_delta",
+            "제어 / AutoScan": "kp ki filter_tau deadband trim_limit lock_error release_error flow_tolerance zero_tolerance scan_min_flow scan_step scan_max_flow scan_max_pressure scan_dwell scan_timeout scan_window scan_hold scan_std scan_slope scan_mean_delta",
             "프로토콜 / 보정": "nex_baud terminator serial_timeout ack_pattern flow_pattern cpt_a cpt_b cpt_zero_status_is_measurement pressure_reference pressure_min pressure_max pressure_label",
         }
         for title, keys in groups.items():
