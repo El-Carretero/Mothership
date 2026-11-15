@@ -1,0 +1,83 @@
+{
+  "date": "2026-11-15",
+  "scope": "MFC-only standalone transport test; not integrated pressure-control validation",
+  "operator_confirmed": {
+    "supply_and_outlet_open": true,
+    "physical_mfc_channels": "CH1 on each of two separate NEX controllers"
+  },
+  "configuration": {
+    "baud": 9600,
+    "unit": "SCCM",
+    "channel_type": "MFC",
+    "device_full_scale": 5000,
+    "pressure_mode": "Off",
+    "pressure_channels_mask": 0,
+    "ratio_mode": "Off"
+  },
+  "controller_A": {
+    "channel": 1,
+    "setpoint_250": {
+      "seconds": 10,
+      "last_2s_mean": 246.9875,
+      "last_2s_min": 246.2,
+      "last_2s_max": 247.6
+    },
+    "setpoint_100": {
+      "seconds": 6,
+      "last_2s_mean": 94.45,
+      "last_2s_min": 94.1,
+      "last_2s_max": 94.8
+    },
+    "post_off_10s": {
+      "last_2s_mean": 14.925,
+      "last_2s_min": 14.8,
+      "last_2s_max": 15
+    },
+    "final": {
+      "rms": "00000000",
+      "setpoint": 0,
+      "flow_readback": 15.7,
+      "stop_errors": []
+    }
+  },
+  "controller_B": {
+    "channel": 1,
+    "setpoint_250": {
+      "seconds": 6,
+      "last_2s_mean": 251.04285714285714,
+      "last_2s_min": 250.1,
+      "last_2s_max": 251.3
+    },
+    "setpoint_100": {
+      "seconds": 6,
+      "last_2s_mean": 99.22857142857143,
+      "last_2s_min": 98.9,
+      "last_2s_max": 99.8
+    },
+    "post_off_6s": {
+      "last_2s_mean": 1.7,
+      "last_2s_min": 1.1,
+      "last_2s_max": 2.5
+    },
+    "final": {
+      "rms": "00000000",
+      "setpoint": 0,
+      "flow_readback": 1.3,
+      "stop_errors": []
+    }
+  },
+  "watchdog_fired": false,
+  "production_configuration_changed": false,
+  "zero_calibration_changed": false,
+  "pressure_interlocks_modified": false,
+  "cpt_opened": false,
+  "dg_opened": false,
+  "cameras_opened": false,
+  "conclusions": {
+    "serial_and_status_commands": "confirmed",
+    "nonzero_setpoint_response": "observed on both physical CH1 channels",
+    "physical_zero_flow": "not established",
+    "absolute_flow_accuracy": "not independently calibrated",
+    "integrated_mapping": "current single-controller CH1/CH2 mapping differs from operator-confirmed topology; unchanged pending CPT/MFC physical pairing"
+  }
+}
