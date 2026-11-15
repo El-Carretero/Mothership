@@ -1,0 +1,356 @@
+{
+  "date": "2026-11-15",
+  "scope": "bounded actual MFCPT Engine AutoScan hardware trials",
+  "operator_approved_7900_as_zero": true,
+  "operator_confirmed_two_cpt_mfc_pairs": true,
+  "production_changes": [
+    "7900 zero interpretation enabled",
+    "two distinct NEX CH1 mappings",
+    "SCCM unit"
+  ],
+  "test_grid_sccm": [
+    0,
+    125,
+    250
+  ],
+  "test_pressure_stop_mbar": 300,
+  "test_stage_stabilization_timeout_s": 30,
+  "test_zero_tolerance_sccm": 20,
+  "test_flow_response_timeout_s": 15,
+  "production_zero_tolerance_sccm": 2,
+  "production_flow_response_timeout_s": 5,
+  "production_stage_stabilization_timeout_s": 45,
+  "physical_zero_flow_verified": false,
+  "parser_regression_tests_passed": 2,
+  "runs": [
+    {
+      "label": "standard",
+      "status": "test_attempts_completed",
+      "engine_close_error": "; CH2 output stop not confirmed",
+      "trials": [
+        {
+          "channel": 1,
+          "request_accepted": true,
+          "initial_pressure_mbar": 191.39999999999998,
+          "end_message": "Communication fault: Flow is not zero after startup sequence; zero flow and OFF confirmed",
+          "request_error": null,
+          "external_stop": null,
+          "pressure_range": [
+            191.29999999999995,
+            191.39999999999998
+          ],
+          "flow_actual_range": [
+            1.9,
+            2.3
+          ],
+          "stable_points": []
+        },
+        {
+          "channel": 2,
+          "request_accepted": false,
+          "initial_pressure_mbar": 41.19999999999993,
+          "end_message": null,
+          "request_error": "Connect and wait for READY; clear any fault before starting",
+          "external_stop": null,
+          "pressure_range": [
+            41.09999999999991,
+            41.19999999999993
+          ],
+          "flow_actual_range": [
+            6.1,
+            7.7
+          ],
+          "stable_points": []
+        }
+      ],
+      "final_controller_states": {
+        "1": {
+          "SF1 0": "OK",
+          "SS1 0": "OK",
+          "RMS": "00000000",
+          "RS1": "0000",
+          "RF1": "0002.0"
+        },
+        "2": {
+          "SF1 0": "OK",
+          "SS1 0": "OK",
+          "RMS": "00000000",
+          "RS1": "0000",
+          "RF1": "0005.8"
+        }
+      },
+      "maps_created": 0
+    },
+    {
+      "label": "offset20",
+      "status": "test_attempts_completed",
+      "engine_close_error": "",
+      "trials": [
+        {
+          "channel": 1,
+          "request_accepted": true,
+          "initial_pressure_mbar": 191.69999999999993,
+          "end_message": "Actual flow does not follow commanded flow; zero flow and OFF confirmed",
+          "request_error": null,
+          "external_stop": null,
+          "pressure_range": [
+            191.69999999999993,
+            191.89999999999998
+          ],
+          "flow_actual_range": [
+            14.6,
+            16.1
+          ],
+          "125_sccm_stage_tail": {
+            "pressure": 191.8,
+            "flow_actual": 14.625
+          },
+          "stable_points": [
+            {
+              "flow": 0,
+              "pressure_mbar": 191.79999999999995,
+              "stable": true,
+              "mean": 191.79999999999995,
+              "median": 191.79999999999995,
+              "std": 0,
+              "slope": 0,
+              "mean_delta": 0,
+              "n": 80,
+              "duration": 3.970290399998703
+            }
+          ]
+        },
+        {
+          "channel": 2,
+          "request_accepted": true,
+          "initial_pressure_mbar": 41.09999999999991,
+          "end_message": "Actual flow does not follow commanded flow; zero flow and OFF confirmed",
+          "request_error": null,
+          "external_stop": null,
+          "pressure_range": [
+            41.09999999999991,
+            41.19999999999993
+          ],
+          "flow_actual_range": [
+            5.4,
+            7.4
+          ],
+          "125_sccm_stage_tail": {
+            "pressure": 41.1,
+            "flow_actual": 5.9625
+          },
+          "stable_points": [
+            {
+              "flow": 0,
+              "pressure_mbar": 41.09999999999991,
+              "stable": true,
+              "mean": 41.11374999999991,
+              "median": 41.09999999999991,
+              "std": 0.034654716375829044,
+              "slope": 0.010409005322054335,
+              "mean_delta": 0.0175000000000054,
+              "n": 80,
+              "duration": 3.9703033000005234
+            }
+          ]
+        }
+      ],
+      "final_controller_states": {
+        "1": {
+          "SF1 0": "OK",
+          "SS1 0": "OK",
+          "RMS": "00000000",
+          "RS1": "0000",
+          "RF1": "0015.1"
+        },
+        "2": {
+          "SF1 0": "OK",
+          "SS1 0": "OK",
+          "RMS": "00000000",
+          "RS1": "0000",
+          "RF1": "0006.4"
+        }
+      },
+      "maps_created": 0
+    },
+    {
+      "label": "response15",
+      "status": "test_attempts_completed",
+      "engine_close_error": "",
+      "trials": [
+        {
+          "channel": 1,
+          "request_accepted": true,
+          "initial_pressure_mbar": 192.39999999999998,
+          "end_message": "AutoScan map rejected: At least three stable scan points are required; previous map preserved; zero flow and OFF confirmed",
+          "request_error": null,
+          "external_stop": "Either CPT reached 300 mbar test cap",
+          "pressure_range": [
+            192.29999999999995,
+            322.5
+          ],
+          "flow_actual_range": [
+            0.5,
+            97.4
+          ],
+          "125_sccm_stage_tail": {
+            "pressure": 230.6,
+            "flow_actual": 37.0625
+          },
+          "stable_points": [
+            {
+              "flow": 0,
+              "pressure_mbar": 192.5,
+              "stable": true,
+              "mean": 192.5025,
+              "median": 192.5,
+              "std": 0.015710997518856837,
+              "slope": 0.0033041771724297486,
+              "mean_delta": 0.0049999999999954525,
+              "n": 80,
+              "duration": 3.970068700000411
+            }
+          ]
+        },
+        {
+          "channel": 2,
+          "request_accepted": true,
+          "initial_pressure_mbar": 41.19999999999993,
+          "end_message": "Stopped by user; zero flow and OFF confirmed",
+          "request_error": null,
+          "external_stop": "Either CPT reached 300 mbar test cap",
+          "pressure_range": [
+            41.09999999999991,
+            41.19999999999993
+          ],
+          "flow_actual_range": [
+            9.6,
+            9.8
+          ],
+          "stable_points": []
+        }
+      ],
+      "final_controller_states": {
+        "1": {
+          "SF1 0": "OK",
+          "SS1 0": "OK",
+          "RMS": "00000000",
+          "RS1": "0000",
+          "RF1": "0001.6"
+        },
+        "2": {
+          "SF1 0": "OK",
+          "SS1 0": "OK",
+          "RMS": "00000000",
+          "RS1": "0000",
+          "RF1": "0008.7"
+        }
+      },
+      "maps_created": 0
+    },
+    {
+      "label": "second_channel",
+      "status": "test_attempts_completed",
+      "engine_close_error": "",
+      "trials": [
+        {
+          "channel": 2,
+          "request_accepted": true,
+          "initial_pressure_mbar": 41.09999999999991,
+          "end_message": "Scan point did not stabilize; scan stopped and previous map preserved; zero flow and OFF confirmed",
+          "request_error": null,
+          "external_stop": null,
+          "pressure_range": [
+            41,
+            187.5
+          ],
+          "flow_actual_range": [
+            0,
+            126.6
+          ],
+          "125_sccm_stage_tail": {
+            "pressure": 186.3,
+            "flow_actual": 124.7875
+          },
+          "stable_points": [
+            {
+              "flow": 0,
+              "pressure_mbar": 41.09999999999991,
+              "stable": true,
+              "mean": 41.05874999999995,
+              "median": 41.09999999999991,
+              "std": 0.049539014161024325,
+              "slope": 0.004711397909892925,
+              "mean_delta": 0.017499999999984084,
+              "n": 80,
+              "duration": 3.9704566999989765
+            }
+          ]
+        }
+      ],
+      "final_controller_states": {
+        "1": {
+          "SF1 0": "OK",
+          "SS1 0": "OK",
+          "RMS": "00000000",
+          "RS1": "0000",
+          "RF1": "0015.0"
+        },
+        "2": {
+          "SF1 0": "OK",
+          "SS1 0": "OK",
+          "RMS": "00000000",
+          "RS1": "0000",
+          "RF1": "0002.1"
+        }
+      },
+      "maps_created": 0
+    }
+  ],
+  "persistent_profile_check": [
+    {
+      "index": 1,
+      "enabled": true,
+      "cpt_zero_status_is_measurement": true,
+      "mfc_channel": 1,
+      "flow_unit": "SCCM",
+      "zero_tolerance": 2,
+      "flow_response_timeout": 5,
+      "scan_timeout": 45
+    },
+    {
+      "index": 2,
+      "enabled": true,
+      "cpt_zero_status_is_measurement": true,
+      "mfc_channel": 1,
+      "flow_unit": "SCCM",
+      "zero_tolerance": 2,
+      "flow_response_timeout": 5,
+      "scan_timeout": 45
+    },
+    {
+      "index": 3,
+      "enabled": false,
+      "cpt_zero_status_is_measurement": true,
+      "mfc_channel": 3,
+      "flow_unit": "device unit",
+      "zero_tolerance": 2,
+      "flow_response_timeout": 5,
+      "scan_timeout": 45
+    }
+  ],
+  "verified_readbacks": [
+    {
+      "channel": 1,
+      "setpoint_sccm": 125,
+      "rms": "10000000"
+    },
+    {
+      "channel": 2,
+      "setpoint_sccm": 125,
+      "rms": "10000000"
+    }
+  ],
+  "validated_maps_created": 0,
+  "highest_scan_setpoint_reached_sccm": 125
+}
