@@ -13,7 +13,7 @@ import csv
 import dataclasses
 from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime, timezone
-from concurrent.futures import Future, CancelledError
+from concurrent.futures import Future, CancelledError, ThreadPoolExecutor
 from collections import deque
 from contextlib import contextmanager
 from functools import wraps
@@ -263,12 +263,16 @@ class ChannelConfig:
         if not self.ack_pattern.strip(): raise ValidationError("ACK pattern must not be empty")
         return self
 
-    def signature(self, demo=False):
+    def signature(self, demo=False, *, legacy=False):
         fields = {k: getattr(self, k) for k in (
             "mfc_channel", "cpt_a", "cpt_b", "cpt_zero_status_is_measurement", "pressure_reference", "pressure_min", "pressure_max",
             "pressure_label", "flow_unit", "flow_max", "setup_tag")}
         fields.update(cpt_identity=self.cpt_serial or self.cpt_port.upper(),
                       nex_identity=self.nex_serial or self.nex_port.upper(), demo=demo)
+        if not legacy:
+            for key in ("cpt_a", "cpt_b", "pressure_reference", "pressure_min", "pressure_max", "flow_max"):
+                fields[key] = float(fields[key]) or 0.0
+            fields["mfc_channel"] = int(fields["mfc_channel"])
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
@@ -878,7 +882,12 @@ class MapRepository:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 saved = data["map"]
-                if data.get("schema") != 2 or saved["signature"] != cfg.signature(demo): continue
+                if data.get("schema") != 2: continue
+                if saved["signature"] != cfg.signature(demo):
+                    original = ChannelConfig(**data["config"]).validate()
+                    if (saved["signature"] != original.signature(demo, legacy=True)
+                            or original.signature(demo) != cfg.signature(demo)):
+                        continue
                 points = [{"pressure_mbar": p, "flow": f, "stable": True} for p, f in saved["points"]]
                 rebuilt = EquilibriumMap.build(points, cfg, demo, saved["source"])
                 return replace(rebuilt, created=saved["created"])
@@ -1049,6 +1058,8 @@ class RuntimeChannel:
     seen_bus_fault: int = 0
     cleanup_future: object = None
     cleanup_thread: object = None
+    settings_pending: bool = False
+    map_save_pending: bool = False
 
 
 class Engine:
@@ -1081,6 +1092,9 @@ class Engine:
         self.history = {i: deque(maxlen=40000) for i in self.channels}
         self.closing = False; self.close_deadline = 0.; self.closed = threading.Event(); self.close_error = ""
         self.next_record = 0.; self.next_disk_check = 0.
+        self.file_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="File persistence")
+        self.file_jobs = []
+        self.settings_save = None; self.disk_check = None
         self.thread = threading.Thread(target=self._run, name="Control coordinator", daemon=False)
         self.thread.start()
 
@@ -1108,11 +1122,38 @@ class Engine:
         except (OSError, ValueError, KeyError, TypeError, ValidationError) as e:
             self.store.event("WARNING", "SETTINGS", "Saved operating settings could not be loaded", {"error": str(e)})
 
-    def _save_runtime_settings(self, changed, mode, target, manual):
+    def _runtime_settings(self, changed, mode, target, manual):
         settings = {str(idx): {"mode": r.mode, "target": r.target, "manual": r.manual}
                     for idx, r in self.channels.items()}
         settings[str(changed.cfg.index)] = {"mode": mode, "target": target, "manual": manual}
-        atomic_json(self.runtime_path, {"schema": 1, "channels": settings})
+        return {"schema": 1, "channels": settings}
+
+    def _submit_file(self, work, commit=lambda result: None, channel=None, label="File operation"):
+        if len(self.file_jobs) >= 32:
+            raise ControlError("File queue is full; wait for pending saves")
+        completion = Future()
+        self.file_jobs.append((self.file_worker.submit(work), commit, completion, channel, label))
+        return completion
+
+    def _poll_files(self):
+        for job in list(self.file_jobs):
+            work, commit, completion, channel, label = job
+            if not work.done(): continue
+            self.file_jobs.remove(job)
+            try:
+                commit(work.result())
+            except Exception as exc:
+                self.event("ERROR", channel, f"{label} failed: {exc}")
+                completion.set_exception(exc)
+            else:
+                completion.set_result(True)
+
+    def _settings_job(self, rt, work, commit):
+        completion = self._submit_file(work, commit, rt.cfg.index, "Settings save")
+        rt.settings_pending = True
+        completion.add_done_callback(lambda done: setattr(rt, "settings_pending", False))
+        self.settings_save = completion
+        return completion
 
     def event(self, level, channel, message, details=None):
         source = "SYSTEM" if channel is None else f"CH{channel}"
@@ -1129,6 +1170,7 @@ class Engine:
         with self.view_lock: return list(self.events)
 
     def _connect(self, rt):
+        if rt.settings_pending: raise ValidationError("Wait for settings to finish saving")
         if rt.state != "OFFLINE": raise ValidationError("Channel is already connected; use Stop or Disconnect")
         if not rt.cfg.enabled: raise ValidationError("Channel is disabled in settings")
         cfg = rt.cfg.validate()
@@ -1180,12 +1222,7 @@ class Engine:
         rt.cancel.set()
         if rt.pending: rt.pending.cancel()
         rt.cancel = threading.Event(); rt.pending = None; rt.pending_op = None; rt.operations.clear()
-        if rt.scan is not None:
-            try:
-                atomic_json(self.store.directory / f"scan_ch{rt.cfg.index}_{uuid.uuid4().hex[:6]}_partial.json",
-                            {"status": "interrupted", "reason": reason, "points": rt.scan.points})
-            except Exception as e:
-                self.event("ERROR", rt.cfg.index, f"Partial scan could not be saved: {e}")
+        scan = rt.scan
         rt.scan = None; rt.state = "STOPPING"; rt.requested = 0.
         rt.stop_reason = reason; rt.stop_latched = fault; rt.stop_deadline = time.monotonic() + 5
         rt.stop_ack_zero = False; rt.stop_ack_off = False; rt.stop_attempts = 1
@@ -1194,6 +1231,13 @@ class Engine:
         rt.operations.extend([("SS", 0., "stop"), ("SF", False, "stop")])
         rt.message = reason + "; verifying zero and OFF"
         self.event("ERROR" if fault else "INFO", rt.cfg.index, rt.message)
+        if scan is not None:
+            path = self.store.directory / f"scan_ch{rt.cfg.index}_{uuid.uuid4().hex[:6]}_partial.json"
+            details = {"status": "interrupted", "reason": reason, "points": [dict(p) for p in scan.points]}
+            try:
+                self._submit_file(lambda: atomic_json(path, details), channel=rt.cfg.index, label="Partial scan save")
+            except Exception as e:
+                self.event("ERROR", rt.cfg.index, f"Partial scan could not be saved: {e}")
 
     def _disconnect(self, rt):
         if rt.state not in ("OFFLINE", "IDLE", "FAULT"):
@@ -1248,15 +1292,24 @@ class Engine:
             if rt.mapping is None: raise ValidationError("Run a valid AutoScan before selecting AUTO")
             rt.mapping.interpolate(target)
         if rt.state in ("STARTING", "SCANNING", "STOPPING"): raise ValidationError("Wait for the current operation or stop it")
-        changed_mode = mode != rt.mode
-        self._save_runtime_settings(rt, mode, target, manual)
-        rt.mode = mode; rt.target = target; rt.manual = manual
-        if changed_mode: rt.controller.reset(rt.flow_ack if rt.flow_ack is not None else 0.)
-        self.event("INFO", rt.cfg.index, "Settings applied", {"mode": mode, "target": target, "manual": manual})
+        settings = self._runtime_settings(rt, mode, target, manual)
+        def commit(result):
+            changed_mode = mode != rt.mode
+            rt.mode = mode; rt.target = target; rt.manual = manual
+            if changed_mode: rt.controller.reset(rt.flow_ack if rt.flow_ack is not None else 0.)
+            self.event("INFO", rt.cfg.index, "Settings applied", {"mode": mode, "target": target, "manual": manual})
+        return self._settings_job(rt, lambda: atomic_json(self.runtime_path, settings), commit)
 
     def _start(self, rt, scan=False):
+        if rt.settings_pending: raise ValidationError("Wait for settings to finish saving")
+        if rt.map_save_pending: raise ValidationError("Wait for the scan map to finish saving")
         if self.store.failed.is_set(): raise ControlError("Recording is unavailable; output cannot start")
         if rt.state != "IDLE": raise ValidationError("Connect and wait for READY; clear any fault before starting")
+        rt.cfg.validate()
+        if not scan:
+            if rt.mode not in ("MANUAL", "AUTO"): raise ValidationError("Choose MANUAL or AUTO")
+            number(rt.target, rt.cfg.pressure_min, rt.cfg.high_pressure_limit, "Target pressure")
+            number(rt.manual, 0, rt.cfg.flow_max, "Manual flow")
         now = time.monotonic()
         p = rt.latest.read()
         if not all(self._fresh(rt, sample=p)): raise ValidationError("Fresh pressure and flow are required")
@@ -1281,7 +1334,7 @@ class Engine:
         if self.closing and action != "shutdown": raise ControlError("Application is shutting down")
         if action not in ("stop_all", "shutdown") and rt is None: raise ValidationError("Choose a channel 1..3")
         if action == "connect": self._connect(rt)
-        elif action == "apply": self._apply(rt, **payload)
+        elif action == "apply": return self._apply(rt, **payload)
         elif action == "start": self._start(rt)
         elif action == "scan": self._start(rt, True)
         elif action == "stop": self._halt(rt)
@@ -1304,12 +1357,17 @@ class Engine:
             cfg = replace(payload["config"]).validate()
             if cfg.index != rt.cfg.index: raise ValidationError("Channel index cannot change")
             proposed = list(self.configs); proposed[cfg.index - 1] = cfg
-            save_configs(self.root / "settings.json", proposed)
-            rt.cfg = cfg; rt.controller = PressureController(cfg); rt.mapping = self.maps.load(cfg, self.demo)
-            self.configs = proposed
-            self.store.put("configuration", (time.time(), cfg.index, json.dumps(asdict(cfg))))
-            with self.view_lock: self.history[cfg.index].clear()
-            self.event("INFO", cfg.index, "Device configuration saved", asdict(cfg))
+            def save():
+                mapping = self.maps.load(cfg, self.demo)
+                save_configs(self.root / "settings.json", proposed)
+                return mapping
+            def commit(mapping):
+                rt.cfg = cfg; rt.controller = PressureController(cfg); rt.mapping = mapping
+                self.configs = proposed
+                self.store.put("configuration", (time.time(), cfg.index, json.dumps(asdict(cfg))))
+                with self.view_lock: self.history[cfg.index].clear()
+                self.event("INFO", cfg.index, "Device configuration saved", asdict(cfg))
+            return self._settings_job(rt, save, commit)
         elif action == "demo_fault":
             if not self.demo: raise ValidationError("Fault injection is available only in DEMO")
             self.plant.fault(rt.cfg.mfc_channel, payload["kind"])
@@ -1366,30 +1424,54 @@ class Engine:
 
     def _finish_scan(self, rt):
         scan = rt.scan
+        cfg = replace(rt.cfg)
         completed = len(scan.points) == len(scan.grid)
-        details = {"points": scan.points, "grid": scan.grid, "completed": completed,
+        details = {"points": [dict(p) for p in scan.points], "grid": list(scan.grid), "completed": completed,
                    "stop_reason": "completed" if completed else "pressure_limit",
                    "finished_utc": datetime.now(timezone.utc).isoformat()}
-        try:
-            atomic_json(self.store.directory / f"scan_ch{rt.cfg.index}_{uuid.uuid4().hex[:6]}.json", details)
-            mapping = EquilibriumMap.build(scan.points, rt.cfg, self.demo)
-            path = self.maps.save(mapping, rt.cfg, details)
-            rt.mapping = mapping
+        reason = ("AutoScan complete" if completed else
+                  f"AutoScan stopped at pressure limit; {len(scan.points)}/{len(scan.grid)} points")
+        rt.scan = None
+        pending_reason = reason + "; map save pending"
+        self._halt(rt, pending_reason)
+        def finish_message(message):
+            if rt.stop_reason == pending_reason:
+                rt.stop_reason = message
+                if rt.message.startswith(pending_reason):
+                    rt.message = message + rt.message[len(pending_reason):]
+        def save():
+            atomic_json(self.store.directory / f"scan_ch{cfg.index}_{uuid.uuid4().hex[:6]}.json", details)
+            mapping = EquilibriumMap.build(details["points"], cfg, self.demo)
+            path = self.maps.save(mapping, cfg, details)
+            warning = None
             try:
                 with path.with_suffix(".csv").open("w", newline="", encoding="utf-8-sig") as f:
-                    writer = csv.writer(f); writer.writerow([f"flow_{rt.cfg.flow_unit}", "pressure_mbar"])
+                    writer = csv.writer(f); writer.writerow([f"flow_{cfg.flow_unit}", "pressure_mbar"])
                     writer.writerows((f, p) for p, f in mapping.points)
             except OSError as e:
-                self.event("WARNING", rt.cfg.index, f"Map saved as JSON; auxiliary CSV failed: {e}")
-            self.store.put("map_figure", (str(path.with_suffix(".png")), mapping.points, rt.cfg.flow_unit))
-            self.event("INFO", rt.cfg.index, "Validated map saved; control will remain stopped", {"path": str(path)})
-            reason = ("AutoScan complete; map saved" if completed else
-                      f"AutoScan stopped at pressure limit; {len(scan.points)}/{len(scan.grid)} points; partial map saved")
+                warning = str(e)
+            return mapping, path, warning
+        def commit(result):
+            mapping, path, warning = result
+            if rt.cfg.signature(self.demo) == mapping.signature:
+                rt.mapping = mapping
+            if warning:
+                self.event("WARNING", cfg.index, f"Map saved as JSON; auxiliary CSV failed: {warning}")
+            self.store.put("map_figure", (str(path.with_suffix(".png")), mapping.points, cfg.flow_unit))
+            self.event("INFO", cfg.index, reason + ("; map saved" if completed else "; partial map saved"), {"path": str(path)})
+        try:
+            completion = self._submit_file(save, commit, cfg.index, "AutoScan map save; previous map preserved")
+            rt.map_save_pending = True
+            def finished(done):
+                rt.map_save_pending = False
+                suffix = "; map save failed; previous map preserved" if done.exception() else (
+                    "; map saved" if completed else "; partial map saved")
+                finish_message(reason + suffix)
+            completion.add_done_callback(finished)
+            return completion
         except Exception as e:
-            reason = f"AutoScan map rejected: {e}; previous map preserved"
-            self.event("ERROR", rt.cfg.index, reason)
-        rt.scan = None
-        self._halt(rt, reason)
+            finish_message(reason + "; map save failed; previous map preserved")
+            self.event("ERROR", cfg.index, f"AutoScan map could not be saved: {e}; previous map preserved")
 
     def _tick_channel(self, rt, now, dt):
         if rt.state == "OFFLINE": return
@@ -1510,13 +1592,26 @@ class Engine:
         try:
             while True:
                 now = time.monotonic()
+                self._poll_files()
                 for _ in range(30):
-                    try: _, _, action, idx, payload, future = self.requests.get_nowait()
+                    try:
+                        request = self.requests.get_nowait()
+                        _, _, action, idx, payload, future = request
                     except queue.Empty: break
+                    if future.cancelled(): continue
+                    if action in ("apply", "config") and self.settings_save and not self.settings_save.done():
+                        self.requests.put(request)
+                        break
                     if not future.set_running_or_notify_cancel(): continue
                     try:
-                        self._handle(action, idx, payload)
-                        future.set_result(True)
+                        result = self._handle(action, idx, payload)
+                        if isinstance(result, Future):
+                            def forward(done, target=future):
+                                try: target.set_result(done.result())
+                                except Exception as exc: target.set_exception(exc)
+                            result.add_done_callback(forward)
+                        else:
+                            future.set_result(True)
                     except Exception as e:
                         self.event("ERROR", idx, str(e)); future.set_exception(e)
                 now = time.monotonic(); dt = clamp(now - last, .001, .5); last = now
@@ -1525,10 +1620,18 @@ class Engine:
                     except Exception as e:
                         self.event("ERROR", rt.cfg.index, f"Control exception: {e}", {"trace": traceback.format_exc()})
                         if rt.state not in ("OFFLINE", "STOPPING", "FAULT"): self._halt(rt, str(e), True)
-                if now >= self.next_disk_check:
+                if (now >= self.next_disk_check and len(self.file_jobs) < 32
+                        and (self.disk_check is None or self.disk_check.done())):
                     self.next_disk_check = now + 30
-                    if shutil.disk_usage(self.root).free < 100 * 1024 * 1024:
-                        self.store.error = "Less than 100 MB free disk space"; self.store.failed.set()
+                    def check_disk():
+                        try: return shutil.disk_usage(self.root).free
+                        except OSError as exc: return exc
+                    def accept_disk(free):
+                        if isinstance(free, OSError) or free < 100 * 1024 * 1024:
+                            self.store.error = (f"Disk check failed: {free}" if isinstance(free, OSError)
+                                                else "Less than 100 MB free disk space")
+                            self.store.failed.set()
+                    self.disk_check = self._submit_file(check_disk, accept_disk, label="Disk check")
                 record = now >= self.next_record
                 if record: self.next_record = now + .1
                 self._publish(now, record)
@@ -1568,6 +1671,9 @@ class Engine:
             for bus in self.buses.values():
                 try: bus.close()
                 except Exception as e: self.close_error += f"; {e}"
+            # Device stops and port cleanup precede waiting for durable file writes.
+            self.file_worker.shutdown(wait=True)
+            self._poll_files()
             while True:
                 try: *_, future = self.requests.get_nowait()
                 except queue.Empty: break

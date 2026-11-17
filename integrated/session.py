@@ -18,12 +18,13 @@ FIELDS = ["sample_wall", "sample_monotonic", "channel", "wall", "name", "state",
 
 
 class CaptureJournal:
-    def __init__(self, path, engine, interval=0.1):
+    def __init__(self, path, engine, interval=0.1, on_error=None):
         self.path = Path(path)
         self.engine = engine
         self.stop_event = threading.Event()
         self.interval = interval
         self.error = None
+        self.on_error = on_error
         self.rows = 0
         self.start = time.time()
         self.file = (self.path / "pressure_flow.csv").open("w", newline="", encoding="utf-8-sig")
@@ -61,6 +62,8 @@ class CaptureJournal:
                 self.sample()
         except Exception as exc:
             self.error = str(exc)
+            if self.on_error:
+                self.on_error(self.error)
 
     def close(self, status, error=None):
         self.stop_event.set()
@@ -93,10 +96,16 @@ def capture_with_telemetry(config, emit, cancel, engine, capture=None):
     journal = None
     status, failure = "complete", None
 
+    def telemetry_failed(error):
+        # Cancel the acquisition immediately; MFC control has its own stop policy.
+        cancel.set()
+        engine.event("ERROR", None, "Pressure/flow recording failed; cancelling camera workflow", {"error": error})
+        emit({"type": "log", "message": f"압력·유량 기록 오류로 촬영 중단 요청: {error}"})
+
     def forward(event):
         nonlocal journal, status
         if event.get("type") == "experiment":
-            journal = CaptureJournal(event["path"], engine)
+            journal = CaptureJournal(event["path"], engine, on_error=telemetry_failed)
             engine.event("INFO", None, "Camera experiment started", {"path": event["path"]})
         if event.get("type") == "done" and event.get("stage") == "capture":
             status = event["status"]
@@ -112,9 +121,10 @@ def capture_with_telemetry(config, emit, cancel, engine, capture=None):
             try:
                 journal.close(status, failure)
             except Exception as exc:
+                status = "telemetry_failed"
                 emit({"type": "log", "message": f"압력·유량 기록 저장 오류: {exc}"})
                 if failure is None:
                     raise
             finally:
-                engine.event("INFO", None, "Camera experiment ended",
+                engine.event("ERROR" if status in ("failed", "telemetry_failed") else "INFO", None, "Camera experiment ended",
                              {"path": str(journal.path), "status": status, "error": failure})

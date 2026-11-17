@@ -76,10 +76,15 @@ class CoreRegressionTests(unittest.TestCase):
         engine.demo = True
         engine.event = Mock()
         engine._halt = Mock()
-        rt = SimpleNamespace(cfg=cfg, scan=scan, mapping=None)
-        engine._finish_scan(rt)
+        engine.file_jobs = []
+        rt = app.RuntimeChannel(cfg, state="SCANNING", scan=scan)
+        with app.ThreadPoolExecutor(max_workers=1) as engine.file_worker:
+            saved_future = engine._finish_scan(rt)
+        engine._poll_files()
+        saved_future.result()
         self.assertEqual(len(rt.mapping.points), 3)
-        self.assertIn("pressure limit; 3/4 points; partial map saved", engine._halt.call_args.args[1])
+        self.assertIn("pressure limit; 3/4 points; map save pending", engine._halt.call_args.args[1])
+        self.assertTrue(any("partial map saved" in str(call) for call in engine.event.call_args_list))
         saved = json.loads(next(engine.store.directory.glob('scan_ch1_*.json')).read_text(encoding='utf-8'))
         self.assertFalse(saved['completed'])
         self.assertEqual(saved['stop_reason'], 'pressure_limit')

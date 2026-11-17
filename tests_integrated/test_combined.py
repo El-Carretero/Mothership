@@ -135,6 +135,46 @@ class CombinedTests(unittest.TestCase):
         self.assertNotEqual(self.engine.snapshot()[1]["state"], "RUNNING")
         self.assertFalse(self.engine.plant.channels[1]["on"])
 
+    def test_journal_failure_cancels_capture_before_workflow_finishes(self):
+        path = self.root / "journal_failure"; path.mkdir()
+        original = CaptureJournal.sample
+        events = []
+        cancel = threading.Event()
+        def fail_in_worker(journal):
+            if threading.current_thread().name == "Capture pressure journal":
+                raise OSError("injected CSV failure")
+            return original(journal)
+        def capture(config, emit, cancel):
+            emit({"type": "experiment", "path": str(path)})
+            self.assertTrue(cancel.wait(2), "Capture must see the journal failure while still running")
+            emit({"type": "done", "stage": "capture", "status": "cancelled"})
+            return path
+        with patch.object(CaptureJournal, "sample", fail_in_worker):
+            with self.assertRaisesRegex(OSError, "injected CSV failure"):
+                capture_with_telemetry(self.config(), events.append, cancel, self.engine, capture=capture)
+        link = json.loads((path / "pressure_flow_link.json").read_text())
+        self.assertEqual(link["status"], "telemetry_failed")
+        self.assertIn("injected CSV failure", link["telemetry_error"])
+        self.assertTrue(any("촬영 중단" in e.get("message", "") for e in events))
+
+    def test_camera_error_is_preserved_when_journal_also_fails(self):
+        path = self.root / "two_failures"; path.mkdir()
+        original = CaptureJournal.sample
+        def fail_in_worker(journal):
+            if threading.current_thread().name == "Capture pressure journal":
+                raise OSError("CSV failure")
+            return original(journal)
+        def capture(config, emit, cancel):
+            emit({"type": "experiment", "path": str(path)})
+            self.assertTrue(cancel.wait(2))
+            raise RuntimeError("camera failure")
+        with patch.object(CaptureJournal, "sample", fail_in_worker):
+            with self.assertRaisesRegex(RuntimeError, "camera failure"):
+                capture_with_telemetry(self.config(), lambda e: None, threading.Event(), self.engine, capture=capture)
+        link = json.loads((path / "pressure_flow_link.json").read_text())
+        self.assertEqual(link["status"], "telemetry_failed")
+        self.assertEqual(link["workflow_error"], "camera failure")
+
     def test_capture_and_running_flow_share_one_window_and_stop(self):
         self.ready(); window = self.make_window()
         window.pressure.manual.setText("100"); window.pressure.apply(start=True)
