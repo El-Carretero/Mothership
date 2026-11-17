@@ -8,7 +8,8 @@ import traceback
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QThread, QTimer, Signal, QUrl
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot, QUrl
+from qt_helpers import show_warning
 from PySide6.QtGui import QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
@@ -566,9 +567,9 @@ class MainWindow(QMainWindow):
             return
         self.play_button.setChecked(False)
         self.worker = Worker(operation, self)
-        self.worker.event.connect(self.on_event)
-        self.worker.failed.connect(lambda text: QMessageBox.warning(self, "작업 오류", text))
-        self.worker.finished.connect(self.worker_finished)
+        self.worker.event.connect(self.on_event, Qt.ConnectionType.QueuedConnection)
+        self.worker.failed.connect(self.worker_failed, Qt.ConnectionType.QueuedConnection)
+        self.worker.finished.connect(self.worker_finished, Qt.ConnectionType.QueuedConnection)
         self.set_busy(True)
         self.activity.setText(description)
         self.progress.setValue(0)
@@ -609,6 +610,12 @@ class MainWindow(QMainWindow):
             self.activity.setText("중지 처리 중 · 예약된 DG 펄스 완료 대기")
             self.log("중지 요청: 이미 시작된 밸브 출력은 취소되지 않습니다.")
 
+    @Slot(str)
+    def worker_failed(self, text):
+        self.log("ERROR: " + text)
+        show_warning(self, "작업 오류", text)
+
+    @Slot()
     def worker_finished(self):
         worker = self.worker
         self.worker = None
@@ -622,6 +629,7 @@ class MainWindow(QMainWindow):
             self.slider.setValue(self.indices.index(1))
         self.activity.setText("대기 · 로그 및 실험 상태 확인")
 
+    @Slot(dict)
     def on_event(self, event):
         kind = event.get("type")
         if kind == "log":

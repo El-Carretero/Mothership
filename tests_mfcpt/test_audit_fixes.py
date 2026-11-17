@@ -136,8 +136,9 @@ class AuditFixTests(unittest.TestCase):
                                     engine._start(rt)
                         finally:
                             release.set()
-                        for work, *_ in engine.file_jobs: work.result(2)
-                engine._poll_files()
+                        while engine.file_jobs:
+                            for work, *_ in list(engine.file_jobs): work.result(3)
+                            engine._poll_files()
                 self.assertEqual(rt.mapping is not None, finished)
                 self.assertFalse(rt.map_save_pending)
                 if finished:

@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication, QMessageBox
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer, QThread
 from PySide6.QtGui import QFontDatabase
 import app_core as core
 from dualcam.config import default_config
@@ -211,6 +211,66 @@ class CombinedTests(unittest.TestCase):
         window = self.make_window()
         values = {window.pressure.fault.itemText(i) for i in range(1, window.pressure.fault.count())}
         self.assertEqual(values, {"pressure loss", "MFC timeout", "bad reply", "high pressure"})
+
+    def test_worker_error_notification_does_not_block_event_processing(self):
+        window = self.make_window()
+        from dualcam import gui
+        seen_threads = []
+        original = gui.show_warning
+        def show(*args):
+            seen_threads.append(QThread.currentThread())
+            return original(*args)
+        def dismiss():
+            for widget in QApplication.topLevelWidgets():
+                if isinstance(widget, QMessageBox): widget.accept()
+        rescue = QTimer(window); rescue.setSingleShot(True); rescue.timeout.connect(dismiss)
+        rescue.start(1500)
+        def fail(emit, cancel): raise OSError("injected worker failure")
+        try:
+            with patch.object(gui, "show_warning", show):
+                window.acquisition.start_worker(fail, "error test")
+                time.sleep(.1)
+                started = time.monotonic(); self.app.processEvents()
+                self.assertLess(time.monotonic() - started, .5)
+                self.wait(lambda: window.acquisition.worker is None)
+            boxes = [w for w in QApplication.topLevelWidgets() if isinstance(w, QMessageBox) and w.isVisible()]
+            self.assertTrue(any("injected worker failure" in w.text() for w in boxes))
+            self.assertTrue(all(not w.isModal() for w in boxes))
+            self.assertEqual(seen_threads, [window.thread()])
+            window.stop_all()
+        finally:
+            rescue.stop(); dismiss()
+
+    def test_busy_plot_export_does_not_block_gui_or_stop(self):
+        window = self.make_window()
+        entered, release = threading.Event(), threading.Event()
+        def hold_plot():
+            with core.PLOT_LOCK:
+                entered.set(); release.wait(3)
+        holder = threading.Thread(target=hold_plot); holder.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            window.pressure.last_plot = 0
+            started = time.monotonic()
+            window.pressure.poll(); window.pressure.canvas.draw()
+            self.assertLess(time.monotonic() - started, .5)
+            self.engine.request("stop_all").result(1)
+            self.assertFalse(release.is_set())
+        finally:
+            release.set(); holder.join(2)
+        self.wait(lambda: window.pressure.last_plot > 0)
+
+    def test_shutdown_warning_returns_without_nested_event_loop(self):
+        window = self.make_window()
+        self.engine.shutdown(5)
+        self.engine.close_error = "injected unconfirmed stop report"
+        window.closing = True; window.shutdown_requested = True
+        started = time.monotonic(); window.finish_close()
+        self.assertLess(time.monotonic() - started, .5)
+        boxes = [w for w in QApplication.topLevelWidgets() if isinstance(w, QMessageBox) and w.isVisible()]
+        self.assertTrue(any("unconfirmed stop" in w.text() for w in boxes))
+        for box in boxes: box.accept()
+        self.wait(lambda: not window.isVisible())
 
 
 if __name__ == "__main__": unittest.main()

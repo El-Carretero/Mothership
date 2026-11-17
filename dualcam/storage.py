@@ -6,7 +6,6 @@ import os
 import re
 import threading
 import time
-import tempfile
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +13,7 @@ import numpy as np
 import tifffile
 from PIL import Image
 from . import __version__
+from shared_io import atomic_json as _atomic_json
 
 def _json_default(value):
     if isinstance(value, (np.integer, np.floating)):
@@ -25,34 +25,7 @@ def _json_default(value):
     raise TypeError(f"Cannot serialize {type(value).__name__}")
 
 def atomic_json(path: Path, value) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Independent windows may save settings simultaneously. Each write owns a
-    # distinct staging file; failed JSON encoding never damages the old file.
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
-                                         prefix="." + path.name + "-", suffix=".tmp",
-                                         dir=path.parent, delete=False) as out:
-            tmp = Path(out.name)
-            json.dump(value, out, indent=2, ensure_ascii=False, default=_json_default, allow_nan=False)
-            out.flush()
-            os.fsync(out.fileno())
-        # Windows may briefly deny replacement while another writer/reader
-        # holds the destination. Keep the complete staging file and retry only
-        # sharing/access conflicts for a bounded interval; never truncate it.
-        deadline = time.monotonic() + 1.0
-        while True:
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError as exc:
-                if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
-                    raise
-                time.sleep(.01)
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+    _atomic_json(path, value, default=_json_default)
 
 
 @contextmanager
@@ -129,6 +102,7 @@ class Experiment:
         self.path, self.manifest = Path(path), manifest
         self._lock = threading.RLock()
         self._last_flush = 0.0
+        self._last_journal_sync = 0.0
         self._frame_keys = {(r["role"], r["index"]) for r in manifest["shots"]}
 
     @classmethod
@@ -137,13 +111,17 @@ class Experiment:
 
     def flush(self):
         with self._lock:
+            self._sync_journal()
             atomic_json(self.path / "experiment.json", self.manifest)
-            journal = self.path / "frames.jsonl"
-            if journal.exists():
-                with journal.open("ab") as out:
-                    out.flush()
-                    os.fsync(out.fileno())
             self._last_flush = time.monotonic()
+
+    def _sync_journal(self):
+        journal = self.path / "frames.jsonl"
+        if journal.exists():
+            with journal.open("ab") as out:
+                out.flush()
+                os.fsync(out.fileno())
+        self._last_journal_sync = time.monotonic()
 
     write_manifest = flush
 
@@ -186,10 +164,10 @@ class Experiment:
             self._frame_keys.add((role, index))
             with (self.path / "frames.jsonl").open("a", encoding="utf-8", newline="\n") as out:
                 out.write(json.dumps(row, ensure_ascii=False, default=_json_default, allow_nan=False) + "\n")
-            # Avoid rewriting/fsyncing a growing manifest at 120 frames/s.
-            # Normal completion/error paths always take a final checkpoint.
-            if time.monotonic() - self._last_flush >= 0.25:
-                self.flush()
+            # Keep the durable journal cadence without rewriting all earlier frames.
+            # State transitions and completion/error paths retain full checkpoints.
+            if time.monotonic() - self._last_journal_sync >= 0.25:
+                self._sync_journal()
             return relative.as_posix()
 
     def finish(self, status: str, extra: dict | None = None):

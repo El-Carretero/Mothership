@@ -9,6 +9,8 @@ from app_core import atomic_json, display_number
 from dualcam.gui import MainWindow as AcquisitionWindow
 from .pressure_ui import PressurePanel
 from .session import capture_with_telemetry
+from qt_helpers import show_warning
+from . import __version__
 
 
 class IntegratedAcquisition(AcquisitionWindow):
@@ -44,11 +46,11 @@ class MainWindow(QMainWindow):
         self.closing = False
         self.shutdown_requested = False
         self.shutdown_warning_shown = False
-        self.setWindowTitle("Gas Interferometry Control v1.0.1 · " + ("DEMO" if engine.demo else "실제 장비"))
+        self.setWindowTitle(f"Gas Interferometry Control v{__version__} · " + ("DEMO" if engine.demo else "실제 장비"))
         self.resize(1560, 1080)
         root = QWidget(); self.setCentralWidget(root); layout = QVBoxLayout(root)
         bar = QHBoxLayout()
-        title = QLabel("GAS CONTROL + DUAL INTERFEROMETRY  |  v1.0.1")
+        title = QLabel(f"GAS CONTROL + DUAL INTERFEROMETRY  |  v{__version__}")
         title.setStyleSheet("font-weight:bold;padding-right:12px")
         bar.addWidget(title)
         mode = QLabel("DEMO · 모의 장비" if engine.demo else "실제 장비")
@@ -105,5 +107,7 @@ class MainWindow(QMainWindow):
         if self.engine.close_error and not self.shutdown_warning_shown:
             self.shutdown_warning_shown = True
             self.close_timer.stop()
-            QMessageBox.warning(self, "장비 정지 확인 결과", self.engine.close_error)
+            notice = show_warning(self, "장비 정지 확인 결과", self.engine.close_error)
+            notice.finished.connect(lambda result: self.close())
+            return
         self.close()

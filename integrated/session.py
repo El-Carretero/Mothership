@@ -9,6 +9,7 @@ import threading
 import time
 
 from app_core import atomic_json
+from version import APP_VERSION, MFCPT_VERSION, ACQUISITION_VERSION
 
 
 FIELDS = ["sample_wall", "sample_monotonic", "channel", "wall", "name", "state",
@@ -31,8 +32,8 @@ class CaptureJournal:
         self.writer = csv.DictWriter(self.file, fieldnames=FIELDS, extrasaction="ignore")
         self.writer.writeheader()
         self.metadata = {
-            "schema": 1, "application": "Gas Interferometry Control 1.0.1",
-            "mfcpt_version": "2.1.1", "acquisition_version": "1.0.7",
+            "schema": 1, "application": f"Gas Interferometry Control {APP_VERSION}",
+            "mfcpt_version": MFCPT_VERSION, "acquisition_version": ACQUISITION_VERSION,
             "demo": engine.demo, "session_database": str(engine.store.db_path.resolve()),
             "started_wall": self.start, "sampling_interval_s": interval,
             "time_basis": "PC wall/monotonic observation time; not camera exposure or DG T0",

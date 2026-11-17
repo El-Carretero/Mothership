@@ -1,0 +1,109 @@
+{
+  "release": "1.1.0",
+  "date_kst": "2026-11-17",
+  "base_commit": "12de0dff6c727eac557e5f91eea27cfde1d46fc6",
+  "components": {
+    "application": "1.1.0",
+    "mfcpt": "2.2.0",
+    "acquisition": "1.1.0"
+  },
+  "tests": {
+    "mfcpt": {
+      "passed": 93,
+      "skipped": 0
+    },
+    "dualcam": {
+      "passed": 120,
+      "skipped": 13
+    },
+    "integrated": {
+      "passed": 17,
+      "skipped": 0
+    },
+    "total_passed": 230,
+    "total_skipped": 13,
+    "new_tests": 12,
+    "full_runner_exit_code": 0,
+    "gui_repetitions": [
+      {
+        "iteration": 1,
+        "returncode": 0,
+        "elapsed_s": 15.694472999999562
+      },
+      {
+        "iteration": 2,
+        "returncode": 0,
+        "elapsed_s": 14.91866630000004
+      },
+      {
+        "iteration": 3,
+        "returncode": 0,
+        "elapsed_s": 15.1340653999996
+      },
+      {
+        "iteration": 4,
+        "returncode": 0,
+        "elapsed_s": 15.23544690000017
+      },
+      {
+        "iteration": 5,
+        "returncode": 0,
+        "elapsed_s": 15.145646799999668
+      }
+    ],
+    "watchdog_injection_passed": true
+  },
+  "historical_gui_stall": {
+    "reproduced": false,
+    "baseline_full_suite_runs": 1,
+    "baseline_integrated_repetitions": 5,
+    "baseline_close_repetitions": 50,
+    "root_cause_of_historical_incident": "unconfirmed"
+  },
+  "confirmed_blocking_path": {
+    "trigger": "Injected capture worker persistence error",
+    "before": "Synchronous QMessageBox.warning waits for dismissal",
+    "after": "Queued GUI slot and nonmodal notification",
+    "before_process_events_seconds": 1.4955487000006542,
+    "after_process_events_seconds": 0.05430700000033539,
+    "automatic_dismissal_after_seconds": 1.5
+  },
+  "benchmark_before": {
+    "manifest_writes": 81,
+    "manifest_bytes": 30931404,
+    "frames": 2400,
+    "dtype": "uint16",
+    "shape": [
+      8,
+      8
+    ],
+    "simulated_frame_rate_hz": 120,
+    "elapsed_save_s": 13.138415299999906,
+    "frame_save_p99_ms": 69.57820000025094,
+    "recovered_frames": 2400,
+    "pixels_verified": true,
+    "fsync_calls_during_frames_and_finish": 160
+  },
+  "benchmark_after": {
+    "manifest_writes": 2,
+    "manifest_bytes": 763852,
+    "frames": 2400,
+    "dtype": "uint16",
+    "shape": [
+      8,
+      8
+    ],
+    "simulated_frame_rate_hz": 120,
+    "elapsed_save_s": 9.668770499936727,
+    "frame_save_p99_ms": 13.021900000239839,
+    "recovered_frames": 2400,
+    "pixels_verified": true,
+    "fsync_calls_during_frames_and_finish": 81
+  },
+  "physical_hardware_used": false,
+  "limitations": [
+    "13 SDK-dependent skips",
+    "Historical single stalled run cannot be attributed conclusively",
+    "Microbenchmark is not a physical camera frame-rate measurement"
+  ]
+}

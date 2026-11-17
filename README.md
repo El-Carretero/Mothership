@@ -1,5 +1,7 @@
 # Mothership
 
+**2026-11-17 / 1.1.0:** GUI error notifications and plot-lock waits corrected; all four storage and code-structure optimizations implemented. **230 tests passed, 13 SDK-dependent skips**; five repeated GUI suites passed. This release was validated with demo/mock devices. [Changes, reproductions and validation scope (한국어)](docs/RELEASE_1.1.0_KO.md).
+
 For a standalone live CPT pressure display, run `run_cpt_monitor.bat`. It refreshes
 the enabled CPT channels every 100 ms, marks stale values unavailable, and reuses
 the existing CPT initialization/parser with the operator-selected `79 00 = zero`
@@ -8,7 +10,7 @@ before using CPTs in the integrated application; both share the laboratory lock.
 
 Integrated gas control and dual-interferometry acquisition for the xLaPPLAs laboratory.
 
-This repository contains **Gas Interferometry Control v1.0.1**, combining **MFCPT 2.1.1** and **DG645 Manta Dual Acquisition 1.0.7** in one Qt application.
+This repository contains **Gas Interferometry Control v1.1.0**, combining **MFCPT 2.2.0** and **DG645 Manta Dual Acquisition 1.1.0** in one Qt application.
 
 ## Capabilities
 
@@ -65,7 +67,9 @@ The initial integration passed **190 checks**, with **18 skipped** because of mi
 |---|---|
 | `app.py` | Integrated application entry point |
 | `integrated/` | Qt pressure interface, common window, experiment telemetry |
-| `app_core.py` | Original MFCPT control and recording engine |
+| `app_core.py` | MFCPT control and recording engine |
+| `legacy_ui.py` | Optional legacy Tk interface |
+| `shared_io.py`, `qt_helpers.py`, `version.py` | Shared file replacement, nonblocking notices and release versions |
 | `dualcam/` | DG645 communication, Manta acquisition, analysis and storage |
 | `tests_mfcpt/`, `tests_dualcam/`, `tests_integrated/` | Regression and integration checks |
 | `tools/` | Installation and offline validation utilities |

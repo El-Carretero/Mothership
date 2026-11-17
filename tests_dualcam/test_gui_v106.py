@@ -48,8 +48,9 @@ class GUI106(unittest.TestCase):
                     test_gui.TestGUI.wait_worker(self, window)
                 self.assertEqual(errors, [])
                 self.assertEqual(window.manifest['status'], 'complete')
-                self.assertEqual(window.manifest['app_version'], '1.0.7')
-                self.assertIn('v1.0.7', window.windowTitle())
+                from dualcam import __version__
+                self.assertEqual(window.manifest['app_version'], __version__)
+                self.assertIn('v' + __version__, window.windowTitle())
                 self.assertEqual(dg.shots, 1)
                 self.assertEqual(len(window.manifest['shots']), 26)
                 for fields in window.camera_fields.values():

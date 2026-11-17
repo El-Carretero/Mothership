@@ -80,7 +80,9 @@ class CoreRegressionTests(unittest.TestCase):
         rt = app.RuntimeChannel(cfg, state="SCANNING", scan=scan)
         with app.ThreadPoolExecutor(max_workers=1) as engine.file_worker:
             saved_future = engine._finish_scan(rt)
-        engine._poll_files()
+            while engine.file_jobs:
+                for work, *_ in list(engine.file_jobs): work.result(3)
+                engine._poll_files()
         saved_future.result()
         self.assertEqual(len(rt.mapping.points), 3)
         self.assertIn("pressure limit; 3/4 points; map save pending", engine._halt.call_args.args[1])

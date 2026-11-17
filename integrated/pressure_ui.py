@@ -18,9 +18,18 @@ import app_core as core
 
 
 class LockedCanvas(FigureCanvasQTAgg):
-    @core.plot_locked
     def draw(self):
-        return super().draw()
+        if not core.PLOT_LOCK.acquire(blocking=False):
+            if not hasattr(self, "_plot_retry"):
+                self._plot_retry = QTimer(self)
+                self._plot_retry.setSingleShot(True)
+                self._plot_retry.timeout.connect(self.draw_idle)
+            if not self._plot_retry.isActive(): self._plot_retry.start(50)
+            return
+        try:
+            return super().draw()
+        finally:
+            core.PLOT_LOCK.release()
 
 
 def button(text, callback, layout):
@@ -48,7 +57,7 @@ class PressurePanel(QWidget):
         self.dialogs = []
         root = QVBoxLayout(self)
         top = QHBoxLayout()
-        top.addWidget(QLabel("MFCPT 2.1.1 · CPT 압력 / NEX1200 유량"))
+        top.addWidget(QLabel(f"MFCPT {core.VERSION} · CPT 압력 / NEX1200 유량"))
         top.addStretch()
         button("기록 열기", self.open_history, top)
         button("현재 구간 내보내기", self.export_live, top)
@@ -193,15 +202,19 @@ class PressurePanel(QWidget):
                                            for t, level, src, message in events[-80:]))
             self.last_events = events
         if self.engine.store.failed.is_set(): self.status.setText("기록 오류: " + self.engine.store.error)
-        if time.monotonic() - self.last_plot >= .5 and not self.closing and self.isVisible():
-            self.last_plot = time.monotonic()
-            end = self.paused[0] if self.paused else time.time()
-            width = float(self.window.currentText())
-            rows = self.paused[1] if self.paused else self.engine.plot_rows(self.current, end-width, end)
-            cfg = self.engine.configs[self.current - 1]
-            self.chart.update(rows, end, width, cfg.flow_unit, autoscale=self.auto_y.isChecked(),
-                              target_tolerance=cfg.lock_error, pressure_label=cfg.pressure_label)
-            self.canvas.draw_idle()
+        if (time.monotonic() - self.last_plot >= .5 and not self.closing and self.isVisible()
+                and core.PLOT_LOCK.acquire(blocking=False)):
+            try:
+                self.last_plot = time.monotonic()
+                end = self.paused[0] if self.paused else time.time()
+                width = float(self.window.currentText())
+                rows = self.paused[1] if self.paused else self.engine.plot_rows(self.current, end-width, end)
+                cfg = self.engine.configs[self.current - 1]
+                self.chart.update(rows, end, width, cfg.flow_unit, autoscale=self.auto_y.isChecked(),
+                                  target_tolerance=cfg.lock_error, pressure_label=cfg.pressure_label)
+                self.canvas.draw_idle()
+            finally:
+                core.PLOT_LOCK.release()
 
     def pause_graph(self, checked):
         end = time.time()
