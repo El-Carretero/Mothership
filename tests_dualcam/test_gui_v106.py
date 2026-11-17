@@ -31,6 +31,7 @@ class GUI106(unittest.TestCase):
     def test_existing_settings_capture_and_display_actual_packed_format(self):
         with tempfile.TemporaryDirectory() as folder, simulated_hardware() as (cameras, dg):
             config = default_config()
+            config['dg']['host'] = '127.0.0.1'  # The simulator replaces the Telnet socket.
             config['output_root'] = folder
             config['acquisition'].update(duration_s=.2, auto_analyze=False)
             for cam, c, identity in zip(cameras, config['cameras'], ('a','b')):
@@ -62,6 +63,7 @@ class GUI106(unittest.TestCase):
     def test_output_button_is_explicit_and_bypasses_camera_validation(self):
         with tempfile.TemporaryDirectory() as folder, simulated_hardware() as (_, device):
             config = default_config()
+            config['dg']['host'] = '127.0.0.1'  # The simulator replaces the Telnet socket.
             config['output_root'] = folder
             settings = Path(folder)/'settings.json'
             atomic_json(settings, config)

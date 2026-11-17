@@ -17,6 +17,7 @@ class NativePipeline(unittest.TestCase):
     def run_case(self, fault=None, fmt='Mono12Packed'):
         with tempfile.TemporaryDirectory() as d:
             cfg = default_config()
+            cfg['dg']['host'] = '127.0.0.1'  # The simulator replaces the Telnet socket.
             cfg.update(backend='hardware', output_root=d)
             cfg['acquisition'].update(duration_s=.25, fps=60, auto_analyze=False)
             for c, identifier in zip(cfg['cameras'], ('a', 'b')):

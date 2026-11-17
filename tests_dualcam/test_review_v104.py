@@ -74,6 +74,7 @@ class Review104(unittest.TestCase):
         # Only the ACK is late; delivery of the trigger is successful exactly once.
         with tempfile.TemporaryDirectory() as d:
             cfg = default_config()
+            cfg['dg']['host'] = '127.0.0.1'  # The simulator replaces the Telnet socket.
             cfg.update(backend='hardware', output_root=d)
             cfg['acquisition'].update(duration_s=1.4, auto_analyze=False)
             for camera, ident in zip(cfg['cameras'], ('a', 'b')):

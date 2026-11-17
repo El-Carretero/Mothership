@@ -89,6 +89,7 @@ class CaptureRecovery(unittest.TestCase):
             for c in cameras:
                 install_capacity(c)
             config = default_config()
+            config['dg']['host'] = '127.0.0.1'  # The simulator replaces the Telnet socket.
             config.update(output_root=folder)
             config['cameras'] = [{**c, 'pixel_format': 'Mono12'} for c in CONFIG]
             config['acquisition'].update(fps=60, duration_s=.2, auto_analyze=False)
@@ -113,6 +114,7 @@ class CaptureRecovery(unittest.TestCase):
             install_capacity(cameras[0])
             install_capacity(cameras[1], packed_max=50)
             config = default_config()
+            config['dg']['host'] = '127.0.0.1'  # The simulator replaces the Telnet socket.
             config['output_root'] = folder
             config['cameras'] = [{**c, 'pixel_format': 'Mono12'} for c in CONFIG]
             events = []
