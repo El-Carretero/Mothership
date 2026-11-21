@@ -39,18 +39,25 @@ def _read(sequence, configs):
         if any(x is None or not math.isfinite(x) for x in
                (sample.value, view.get("flow_acknowledged"), view.get("flow_actual"))):
             raise core.ControlError(f"CH{ch}: invalid pressure or flow readback during pressure recalibration")
-        cap = min(cfg.high_pressure_limit, sequence.target + PRESSURE_HEADROOM_MBAR)
+        cap = min(cfg.high_pressure_limit, sequence.targets[ch] + PRESSURE_HEADROOM_MBAR)
         if sample.value >= cap:
             raise core.ControlError(f"CH{ch}: reached {cap:g} mbar recalibration pressure limit")
     return now, state, pressure
 
 
-def _plateau(sequence, configs, level, requested, deadline):
+def _audit_level(sequence, levels):
+    if isinstance(sequence.target, (list, tuple)):
+        return [levels[ch] for ch in (1, 2)]
+    return levels[1]
+
+
+def _plateau(sequence, configs, levels, requested, deadline):
     sequence.apply("MANUAL", requested)
     history = {ch: deque() for ch in configs}
     until = min(deadline, time.monotonic() + 26.0)
     direct_since = None
     candidate = None
+    target_level = levels == sequence.targets
     while time.monotonic() < until:
         now, state, samples = _read(sequence, configs)
         tracking = sequence.tracking(state, requested)
@@ -71,8 +78,9 @@ def _plateau(sequence, configs, level, requested, deadline):
             while rows and rows[0][0] < now - PLATEAU_SECONDS:
                 rows.popleft()
 
-        direct = level == sequence.target and all(
-            in_operating_band(sample.value, sequence.target) for sample in samples.values())
+        direct = target_level and all(
+            in_operating_band(sample.value, sequence.targets[ch]) for ch, sample in samples.items()
+        )
         if not direct:
             direct_since = None
         elif direct_since is None:
@@ -86,7 +94,7 @@ def _plateau(sequence, configs, level, requested, deadline):
                and abs(item["slope"]) <= 0.45 for item in stats.values()):
             held = 0.0 if direct_since is None else max(0.0, min(s.mono for s in samples.values()) - direct_since)
             candidate = {
-                "level_mbar": level,
+                "level_mbar": _audit_level(sequence, levels),
                 "target_band_seconds": held,
                 "channels": {
                     ch: {
@@ -98,9 +106,9 @@ def _plateau(sequence, configs, level, requested, deadline):
                     for ch, rows in history.items()
                 },
             }
-            near = all(in_operating_band(row["pressure_mbar"], sequence.target)
-                       for row in candidate["channels"].values())
-            if level != sequence.target or not near or held >= TARGET_HOLD_SECONDS:
+            near = all(in_operating_band(row["pressure_mbar"], sequence.targets[ch])
+                       for ch, row in candidate["channels"].items())
+            if not target_level or not near or held >= TARGET_HOLD_SECONDS:
                 return candidate
         time.sleep(0.08)
     _, state, _ = _read(sequence, configs)
@@ -109,7 +117,7 @@ def _plateau(sequence, configs, level, requested, deadline):
     if any(state[ch]["mode"] != "MANUAL" for ch in configs) or not sequence.tracking(state, requested):
         raise core.ControlError("MFC manual commands were not acknowledged during recalibration")
     if candidate is None:
-        raise CalibrationUnavailable(f"No stable paired plateau near {level:g} mbar")
+        raise CalibrationUnavailable(f"No stable paired plateau near {_audit_level(sequence, levels)} mbar")
     return candidate
 
 
@@ -172,34 +180,42 @@ def _map(cfg, old, observations, target, direct, demo):
 
 def recalibrate(sequence):
     """Return validated per-channel maps and their audit; the caller owns restart and shutdown."""
-    target = sequence.target
+    targets = sequence.targets
     configs = {cfg.index: cfg for cfg in sequence.configs}
     if set(configs) != {1, 2}:
         raise core.ValidationError("Pressure recalibration requires channels 1 and 2")
     old = {ch: sequence.engine.channels[ch].mapping for ch in configs}
     if any(mapping is None for mapping in old.values()):
         raise core.ValidationError("Pressure recalibration needs the registered paired maps")
-    old_gains = {ch: mapping.interpolate(target)[1] for ch, mapping in old.items()}
-    lower = max(cfg.pressure_min for cfg in configs.values())
-    upper = min(*(cfg.high_pressure_limit for cfg in configs.values()), target + PRESSURE_HEADROOM_MBAR) - 3.0
-    levels = [
-        level for level in (target - LEVEL_STEP_MBAR, target, target + LEVEL_STEP_MBAR)
-        if lower <= level <= upper
-    ]
-    if target not in levels or len(levels) < 2:
+    old_gains = {ch: mapping.interpolate(targets[ch])[1] for ch, mapping in old.items()}
+    upper = {
+        ch: min(cfg.high_pressure_limit, targets[ch] + PRESSURE_HEADROOM_MBAR) - 3.0
+        for ch, cfg in configs.items()
+    }
+    ordered_levels = []
+    for offset in (-LEVEL_STEP_MBAR, 0.0, LEVEL_STEP_MBAR):
+        levels = {ch: targets[ch] + offset for ch in configs}
+        if all(cfg.pressure_min <= levels[ch] <= upper[ch] for ch, cfg in configs.items()):
+            ordered_levels.append(levels)
+    if targets not in ordered_levels or len(ordered_levels) < 2:
         raise CalibrationUnavailable("Insufficient pressure room for a conservative local scan")
     deadline = time.monotonic() + CALIBRATION_SECONDS
-    audit = {"target_mbar": target, "planned_levels_mbar": levels, "plateaus": [], "channels": {}}
+    audit = {
+        "target_mbar": sequence.target,
+        "planned_levels_mbar": [_audit_level(sequence, levels) for levels in ordered_levels],
+        "plateaus": [],
+        "channels": {},
+    }
     sequence.checkpoint("pressure_recalibrating", pressure_recovery=audit)
     measured = {ch: [] for ch in configs}
     _, state, samples = _read(sequence, configs)
     if not sequence.tracking(state):
         raise core.ControlError("Untracked flow at entry to pressure recalibration")
     direct = None
-    for level in levels:
+    for levels in ordered_levels:
         requested = {
             ch: _command(
-                samples[ch].value, state[ch]["flow_acknowledged"], level,
+                samples[ch].value, state[ch]["flow_acknowledged"], levels[ch],
                 _gain(measured[ch], old_gains[ch]) if measured[ch] else old_gains[ch], cfg,
             )
             for ch, cfg in configs.items()
@@ -207,19 +223,20 @@ def recalibrate(sequence):
         for _ in range(MAX_ATTEMPTS_PER_LEVEL):
             if time.monotonic() >= deadline:
                 break
-            point = _plateau(sequence, configs, level, requested, deadline)
+            point = _plateau(sequence, configs, levels, requested, deadline)
             audit["plateaus"].append(point)
             for ch, row in point["channels"].items():
                 measured[ch].append(row)
             sequence.checkpoint("pressure_recalibrating", pressure_recovery=audit)
             if point["target_band_seconds"] >= TARGET_HOLD_SECONDS:
                 direct = point["channels"]
-            if all(in_operating_band(row["pressure_mbar"], level) for row in point["channels"].values()):
+            if all(in_operating_band(row["pressure_mbar"], levels[ch])
+                   for ch, row in point["channels"].items()):
                 break
             updated = {
-                ch: _command(row["pressure_mbar"], row["ack_sccm"], level,
+                ch: _command(row["pressure_mbar"], row["ack_sccm"], levels[ch],
                              _gain(measured[ch], old_gains[ch]), configs[ch])
-                if not in_operating_band(row["pressure_mbar"], level) else requested[ch]
+                if not in_operating_band(row["pressure_mbar"], levels[ch]) else requested[ch]
                 for ch, row in point["channels"].items()
             }
             if updated == requested:
@@ -231,7 +248,7 @@ def recalibrate(sequence):
     result = {}
     for ch, cfg in configs.items():
         result[ch], audit["channels"][ch] = _map(
-            cfg, old[ch], measured[ch], target, direct[ch] if direct else None, sequence.engine.demo,
+            cfg, old[ch], measured[ch], targets[ch], direct[ch] if direct else None, sequence.engine.demo,
         )
     sequence.checkpoint("pressure_recalibrated", pressure_recovery=audit)
     return result, audit

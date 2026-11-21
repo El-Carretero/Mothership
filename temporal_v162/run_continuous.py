@@ -5,7 +5,7 @@ remain unchanged. No hardware is accessed without --execute.
 """
 from pathlib import Path
 from copy import deepcopy
-import json,os,queue,threading,time,traceback
+import json,math,os,queue,threading,time,traceback
 
 from .archive_storage import atomic_json
 from .dg_separated import synchronize_valve_timing
@@ -13,6 +13,7 @@ from .packed_storage import FRAME_LEDGER, PACKED_FILE, PACKED_HEIGHT, PACKED_WID
 from .shared import MeasuredQueue,stamp
 
 FPS=60
+DEFAULT_REFERENCE_SECONDS=60.
 REFERENCE_FRAMES=3600
 TRIAL_COUNT=50
 PERIOD_S=2.1
@@ -35,31 +36,40 @@ def timing_for_offset(probe_delay_ms):
     timing=dict(TIMING);timing['valve_delay_ms']=1000.-probe_delay_ms
     return timing
 
-def frames_for_trials(trial_count):
-    if type(trial_count) is not int or not 1<=trial_count<=100:raise ValueError('trial_count must be 1..100')
-    return int(round((60.+trial_count*PERIOD_S+1.)*FPS))+1
+def frames_for_reference(reference_seconds):
+    if not math.isfinite(reference_seconds) or reference_seconds < 1 / FPS:
+        raise ValueError('Reference time must be at least one camera frame')
+    return round(reference_seconds * FPS)
 
-def plan(trial_count=TRIAL_COUNT,probe_delay_ms=0.):
+def frames_for_trials(trial_count, reference_seconds=DEFAULT_REFERENCE_SECONDS):
+    if type(trial_count) is not int or not 1<=trial_count<=100:raise ValueError('trial_count must be 1..100')
+    return frames_for_reference(reference_seconds)+round((trial_count*PERIOD_S+1.)*FPS)+1
+
+def plan(trial_count=TRIAL_COUNT,probe_delay_ms=0.,reference_seconds=DEFAULT_REFERENCE_SECONDS,*,reference_frames=None):
     timing=timing_for_offset(probe_delay_ms)
+    if reference_frames is None:
+        reference_frames=frames_for_reference(reference_seconds)
     return dict(version='1.5.1',fps=FPS,time_axis='frame_index / 60 (user-selected nominal assumption)',
-        camera_ids=IDS,reference_frames=REFERENCE_FRAMES,reference_nominal_s=60.,
+        camera_ids=IDS,reference_frames=reference_frames,reference_nominal_s=reference_seconds,
         camera_configurations=1,camera_arms=1,camera_start_events=1,
         dg_master_commands=2,valve_burst_count=trial_count,cycle_period_s=PERIOD_S,
         probe_delay_ms=float(probe_delay_ms),valve_delay_ms=timing["valve_delay_ms"],
         delay_sign="positive probe delay advances valve opening relative to camera timeline",
-        pre_wait_s=1.,valve_width_s=.1,recovery_s=1.,expected_frames_per_camera=frames_for_trials(trial_count),
+        pre_wait_s=1.,valve_width_s=.1,recovery_s=1.,expected_frames_per_camera=frames_for_trials(trial_count,reference_seconds),
         acquisition_only_tail_s=1.,save_queue_capacity=1024,automatic_retries=0,
         raw_pixel_format='Mono12Packed',analysis_deferred=True,
-        reference_to_valve_handoff='PC schedules second master command near +60 s; DG schedules the finite valve pulse burst',
+        reference_to_valve_handoff=f'PC schedules second master command near +{reference_seconds:g} s; DG schedules the finite valve pulse burst',
         inactive_outputs='equal paired delays request zero width; electrical suppression not yet measured',
         pulse_edge_accuracy_verified=False,analysis_reference_policy='MZ overlapping local Fourier; C1/A/B matching; causal pre-valve reference refresh',
         mz_background_rectangles_xyxy=[[288,28,704,56],[80,420,180,500],[640,420,720,500]])
 
 def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
-            frame_count=None,reference_frames=REFERENCE_FRAMES,reference_seconds=60.,prepare_margin=10.,
+            frame_count=None,reference_frames=None,reference_seconds=DEFAULT_REFERENCE_SECONDS,prepare_margin=10.,
             trial_count=TRIAL_COUNT,probe_delay_ms=0.,*,check_pressure=None,before_valves=None):
     timing=dict(cfg.get('dg', {}), **timing_for_offset(probe_delay_ms))
-    frame_count=frames_for_trials(trial_count) if frame_count is None else frame_count
+    capture_plan=plan(trial_count,probe_delay_ms,reference_seconds,reference_frames=reference_frames)
+    frame_count=capture_plan['expected_frames_per_camera'] if frame_count is None else frame_count
+    reference_frames=capture_plan['reference_frames']
     pair_options = {}
     if pair_factory is None:
         from dualcam.cameras import MantaPair
@@ -68,7 +78,7 @@ def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
     root.mkdir(parents=True,exist_ok=False)
     (root/'ATTEMPT_STARTED.txt').write_text(stamp()+'\nNo automatic retry.\n')
     (root/'continuous').mkdir()
-    report=dict(plan=plan(trial_count,probe_delay_ms),status='preparing',config=cfg,started=stamp(),hardware_output_edges_measured=False)
+    report=dict(plan=capture_plan,status='preparing',config=cfg,started=stamp(),hardware_output_edges_measured=False)
     report['raw_storage'] = dict(format='Mono12Packed', file=PACKED_FILE, ledger=FRAME_LEDGER,
                                  size_bytes=None, finalized=False)
     spool = PackedWriter(root)

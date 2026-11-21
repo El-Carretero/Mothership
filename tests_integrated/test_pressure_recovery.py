@@ -353,7 +353,7 @@ class PressureSchedulingTests(unittest.TestCase):
                 patch.object(sequence.core, "load_configs", return_value=configs),
                 patch.object(sequence.core, "InstanceLock", return_value=lock),
                 patch.object(sequence, "SeparatedDG"),
-                patch.object(sequence, "check_capture_capacity"),
+                patch.object(sequence.CaptureDrivePool, "available"),
                 patch.object(sequence, "run_condition", side_effect=outcomes) as run_condition,
                 patch.object(sequence, "emit_json") as emit,
             ):

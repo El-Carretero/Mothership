@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from uuid import uuid4
 
 import app_core as core
 from dualcam.config import merge_defaults, settings_path
@@ -15,10 +16,9 @@ from dualcam.dg645 import validate_timing
 from temporal_v162 import run_continuous
 from temporal_v162.archive_storage import DEFAULT_ARCHIVE_ROOT, LOCAL_RESERVE
 from temporal_v162.dg_separated import SeparatedDG
-from temporal_v162.run_scan import (
-    capture_capacity, check_capture_capacity, execute_scan, make_plan, packed_bytes_per_cycle,
-)
+from temporal_v162.run_scan import execute_scan, make_plan, packed_bytes_per_cycle
 
+from .capture_storage import CaptureDrivePool, DEFAULT_CAPTURE_DRIVES, DRIVE_RESERVE_BYTES, pressure_label
 from .pressure_band import OPERATING_ERROR_MBAR, RecordedPressureBand, in_operating_band
 from .pressure_recovery import CalibrationUnavailable, recalibrate
 
@@ -39,21 +39,42 @@ def read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
+def pressure_targets(target):
+    """Return MFC1 and MFC2 targets for a shared value or an ordered pair."""
+    if isinstance(target, (list, tuple)):
+        if len(target) != len(CHANNELS):
+            raise ValueError("A pressure pair must contain MFC1 and MFC2 targets")
+        values = target
+    else:
+        values = (target, target)
+    return {
+        ch: core.number(value, 0.0, name=f"CH{ch} pressure target (mbar)")
+        for ch, value in zip(CHANNELS, values)
+    }
+
+
 def load_recipe(path):
     recipe = read_json(path)
     targets = recipe["pressure_targets_mbar"]
     if not isinstance(targets, list) or not targets:
         raise ValueError("A list of pressure targets is required")
-    recipe["pressure_targets_mbar"] = [
-        core.number(target, 0.0, name="Pressure target (mbar)") for target in targets
-    ]
+    normalized = []
+    for target in targets:
+        by_channel = pressure_targets(target)
+        normalized.append(list(by_channel.values()) if isinstance(target, list) else by_channel[1])
+    recipe["pressure_targets_mbar"] = normalized
     for name in ("settle_seconds", "recover_seconds", "pressure_timeout_s"):
         recipe[name] = core.number(recipe[name], 0.1, name=name)
+    recipe["reference_seconds"] = core.number(
+        recipe.get("reference_seconds", run_continuous.DEFAULT_REFERENCE_SECONDS), 0.1,
+        name="reference_seconds",
+    )
     if recipe["pressure_timeout_s"] <= max(recipe["settle_seconds"], recipe["recover_seconds"]):
         raise ValueError("Pressure timeout must exceed the confirmation periods")
     scan = make_plan(
         cycles=recipe["cycles"], trials=recipe["trials"],
         start_ms=recipe["start_ms"], step_ms=recipe["step_ms"],
+        reference_seconds=recipe["reference_seconds"],
     )
     return recipe, scan
 
@@ -68,6 +89,7 @@ class PressurePreparation:
     def __init__(self, recipe, target, engine, output, stop_file, cancel):
         self.recipe = recipe
         self.target = target
+        self.targets = pressure_targets(target)
         self.engine = engine
         self.output = output
         self.stop_file = stop_file
@@ -75,7 +97,7 @@ class PressurePreparation:
         self.configs = engine.configs[:2]
         self.report = {
             "status": "preparing",
-            "target_mbar": {str(ch): target for ch in CHANNELS},
+            "target_mbar": {str(ch): self.targets[ch] for ch in CHANNELS},
             "pressure_database": str(engine.store.db_path.resolve()),
             "pressures_mbar_tolerance": OPERATING_ERROR_MBAR,
         }
@@ -120,7 +142,10 @@ class PressurePreparation:
             future.result(timeout=10.)
 
     def apply(self, mode, flows):
-        self.requests("apply",{ch:dict(mode=mode,target=self.target,manual=flows.get(ch,0.)) for ch in CHANNELS})
+        self.requests("apply", {
+            ch: dict(mode=mode, target=self.targets[ch], manual=flows.get(ch, 0.))
+            for ch in CHANNELS
+        })
 
     def healthy_state(self, mode):
         state = self.check(active=True)
@@ -146,7 +171,7 @@ class PressurePreparation:
             channel = self.engine.channels[ch]
             if channel.mapping is None:
                 raise ValueError(f"CH{ch} has no registered pressure map")
-            flows[ch] = channel.mapping.interpolate(self.target)[0]
+            flows[ch] = channel.mapping.interpolate(self.targets[ch])[0]
         self.checkpoint("connecting", initial_sccm=flows)
         if reconnect:
             self.requests("connect")
@@ -163,7 +188,9 @@ class PressurePreparation:
         def at_initial_flow(state):
             nonlocal tracking_since
             now = time.monotonic()
-            ready = self.tracking(state,flows) and all(state[ch]["pressure"] >= self.target-20. for ch in CHANNELS)
+            ready = self.tracking(state, flows) and all(
+                state[ch]["pressure"] >= self.targets[ch] - 20. for ch in CHANNELS
+            )
             tracking_since = (now if tracking_since is None else tracking_since) if ready else None
             return tracking_since is not None and now-tracking_since >= 1.
 
@@ -177,7 +204,7 @@ class PressurePreparation:
     def wait_band(self, duration):
         uri = self.engine.store.db_path.resolve().as_uri()+"?mode=ro"
         stale = {c.index:c.stale_seconds for c in self.configs}
-        band = RecordedPressureBand(self.target,stale,time.monotonic())
+        band = RecordedPressureBand(self.targets, stale, time.monotonic())
         with closing(sqlite3.connect(uri,uri=True,timeout=.25)) as db:
             band.cursor = db.execute("SELECT COALESCE(MAX(id),0) FROM pressure").fetchone()[0]
             def confirmed(state):
@@ -209,7 +236,7 @@ class PressurePreparation:
             for ch in CHANNELS
         ):
             raise core.ControlError("Fresh CPT samples are required before the valve burst")
-        if any(not in_operating_band(samples[ch].value, self.target) for ch in CHANNELS):
+        if any(not in_operating_band(samples[ch].value, self.targets[ch]) for ch in CHANNELS):
             raise PressureTimeout("Pressure left the confirmed band before the valve burst")
         band, duration = self.band_confirmation
         uri = self.engine.store.db_path.resolve().as_uri() + "?mode=ro"
@@ -256,6 +283,8 @@ class PressureRecovery:
             raise PressureUnrecovered(str(exc)) from exc
 
     def preserve_attempt(self, folder):
+        if callable(folder):
+            folder = folder()
         if folder is None:
             return
         report = read_json(folder / "run_report.json")
@@ -266,28 +295,27 @@ class PressureRecovery:
                 or last_trigger.get("stage") != "camera_start"
                 or report.get("dg_disarmed_before_any_valve_trigger") is not True):
             raise core.ControlError("Failed shot could not be verified as unfired and cleaned up")
-        attempts = self.output / "blocked_attempts"
+        parent = self.output if folder.is_relative_to(self.output) else folder.parent
+        attempts = parent / "blocked_attempts"
         attempts.mkdir(exist_ok=True)
         suffix = "after_recalibration" if self.used else "before_recalibration"
         destination = attempts / f"{folder.name}_{suffix}"
         if destination.exists():
-            raise FileExistsError(destination)
+            destination = destination.with_name(f"{destination.name}_{uuid4().hex[:12]}")
         folder.rename(destination)
         self.pressure.checkpoint("pressure_blocked_shot", blocked_attempt=str(destination))
 
 
-def run_condition(output, archive, stop_file, recipe, target, plan, config, configs, data_dir):
+def run_condition(output, archive, stop_file, recipe, target, plan, config, configs, data_dir,
+                  *, capture_pool=None):
     output.mkdir()
     engine = core.Engine(configs, data_dir, demo=False)
     pressure = PressurePreparation(recipe, target, engine, output, stop_file, threading.Event())
     recovery = PressureRecovery(pressure, output)
     ready_for_first_delay = True
 
-    def capture_delay(folder, trials, offset):
+    def capture_delay(folder, trials, offset, *, allocate_folder=None):
         nonlocal ready_for_first_delay
-        needed = packed_bytes_per_cycle(plan) + LOCAL_RESERVE
-        if shutil.disk_usage(folder.parent).free < needed:
-            raise RuntimeError(f"Capture needs {needed / 1e9:.1f} GB free before the next delay")
         pressure.check(active=True)
         if ready_for_first_delay:
             ready_for_first_delay = False
@@ -295,16 +323,27 @@ def run_condition(output, archive, stop_file, recipe, target, plan, config, conf
             recovery.run(lambda: pressure.wait_band(recipe["recover_seconds"]))
         camera_config = run_continuous.config_for_ids(config, offset)
         dg_settings = camera_config["dg"]
+        reference_seconds = plan.get("reference_seconds_per_cycle", run_continuous.DEFAULT_REFERENCE_SECONDS)
+        reference_option = ({"reference_seconds": reference_seconds}
+                            if reference_seconds != run_continuous.DEFAULT_REFERENCE_SECONDS else {})
 
         def capture():
+            nonlocal folder
+            if allocate_folder is not None:
+                folder = allocate_folder()
+            else:
+                needed = packed_bytes_per_cycle(plan) + LOCAL_RESERVE
+                if shutil.disk_usage(folder.parent).free < needed:
+                    raise RuntimeError(f"Capture needs {needed / 1e9:.1f} GB free before the next delay")
             dg = SeparatedDG(dg_settings["host"], dg_settings["port"], trial_count=trials)
             return run_continuous.execute(
                 folder, camera_config, dg, trial_count=trials, probe_delay_ms=offset,
                 check_pressure=lambda: pressure.check(active=True),
                 before_valves=pressure.verify_before_valves,
+                **reference_option,
             )
 
-        return recovery.run(capture, capture_folder=folder)
+        return recovery.run(capture, capture_folder=lambda: folder)
 
     pressure_stopped = False
     stop_error = None
@@ -313,7 +352,11 @@ def run_condition(output, archive, stop_file, recipe, target, plan, config, conf
     try:
         pressure.check()
         recovery.run(pressure.begin, preparation=True)
-        execute_scan(output / "scan", plan, capture_fn=capture_delay, archive_root=archive)
+        scan_options = {}
+        if capture_pool is not None:
+            targets = pressure_targets(target)
+            scan_options["select_folder"] = lambda offset: capture_pool.folder(targets, offset)
+        execute_scan(output / "scan", plan, capture_fn=capture_delay, archive_root=archive, **scan_options)
         scan_complete = True
     except PressureUnrecovered as exc:
         skipped = str(exc)
@@ -372,12 +415,18 @@ def main(argv=None):
 
     recipe, plan = load_recipe(args.recipe)
     targets = recipe["pressure_targets_mbar"]
-    total_plan = dict(plan, cycles=plan["cycles"] * len(targets))
+    capture_pool = CaptureDrivePool(DEFAULT_CAPTURE_DRIVES, plan)
     emit_json(dict(
         type="plan", execute=args.execute, pressure_targets_mbar=targets, scan=plan,
         valve_outputs=["AB", "CD"],
-        capacity=capture_capacity(total_plan),
-        nominal_capture_s=60 + plan["trials_per_cycle"] * plan["period_s"] + 1,
+        capacity=dict(
+            capture_drives=[str(drive) for drive in capture_pool.drives],
+            estimated_packed_bytes_per_cycle=packed_bytes_per_cycle(plan),
+            estimated_total_packed_bytes=len(targets) * plan["cycles"] * packed_bytes_per_cycle(plan),
+            reserve_bytes_per_drive=DRIVE_RESERVE_BYTES,
+            required_free_bytes_before_cycle=capture_pool.required_free_bytes,
+        ),
+        nominal_capture_s=plan["reference_seconds_per_cycle"] + plan["trials_per_cycle"] * plan["period_s"] + 1,
         pressure_recalibrations_per_condition=1,
     ))
     if not args.execute:
@@ -403,16 +452,18 @@ def main(argv=None):
 
     lock = core.InstanceLock(core.user_data_dir() / "laboratory.lock")
     try:
-        check_capture_capacity(output.parent, total_plan)
+        capture_pool.available()
         output.mkdir()
         core.atomic_json(output / "recipe.json", recipe)
         stop_file = output / "STOP_REQUESTED"
         results = []
         for index, target in enumerate(targets, 1):
-            folder = f"pressure_{index:02d}_{target:g}mbar"
+            values = target if isinstance(target, list) else [target]
+            label = "_".join(pressure_label(value) for value in values)
+            folder = f"pressure_{index:02d}_{label}"
             result = run_condition(
                 output / folder, archive_root / folder, stop_file,
-                recipe, target, plan, config, configs, args.data_dir,
+                recipe, target, plan, config, configs, args.data_dir, capture_pool=capture_pool,
             )
             results.append(result)
             core.atomic_json(output / "pressure_conditions.json", results)
