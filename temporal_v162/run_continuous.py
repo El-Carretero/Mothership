@@ -67,7 +67,7 @@ def plan(trial_count=TRIAL_COUNT,probe_delay_ms=0.,reference_seconds=DEFAULT_REF
 
 def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
             frame_count=None,reference_frames=None,reference_seconds=DEFAULT_REFERENCE_SECONDS,prepare_margin=10.,
-            trial_count=TRIAL_COUNT,probe_delay_ms=0.,*,check_pressure=None,before_valves=None,spool_dir=None):
+            trial_count=TRIAL_COUNT,probe_delay_ms=0.,*,check_pressure=None,before_valves=None,spool_dir=None,prepare_valves=None):
     timing=dict(cfg.get('dg', {}), **timing_for_offset(probe_delay_ms))
     capture_plan=plan(trial_count,probe_delay_ms,reference_seconds,reference_frames=reference_frames)
     frame_count=capture_plan['expected_frames_per_camera'] if frame_count is None else frame_count
@@ -142,11 +142,25 @@ def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
         ledger('valves')
         handoff['ledger_write_s'] = clock()-marker_started
         handoff['ledger_completed_after_camera_start_s'] = clock()-start
+        def refresh_pressure(label):
+            if prepare_valves is not None:
+                health()
+                checked = clock()
+                prepare_valves()
+                handoff[label] = clock()-checked
+
+        refresh_pressure('early_pressure_refresh_s')
         def valve_guard():
             handoff['dg_verified_after_camera_start_s'] = clock()-start
             health()
+            mid_reference_refresh = False
             while clock()<target:
-                health();sleep(min(.005,max(0,target-clock())))
+                health()
+                if (prepare_valves is not None and not mid_reference_refresh
+                        and 1.5 < target-clock() <= 3.0):
+                    refresh_pressure('late_pressure_refresh_s')
+                    mid_reference_refresh = True
+                sleep(min(.005,max(0,target-clock())))
             health()
             if clock()-target>VALVE_HANDOFF_ALLOWANCE_S:raise TimeoutError('Valve start missed nominal target by >1 s; no valve burst')
             while any(counts[r]<reference_frames for r in IDS):

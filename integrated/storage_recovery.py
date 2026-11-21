@@ -20,6 +20,12 @@ class StorageRecovery:
             raise ValueError("Selected scratch spool differs from the storage recovery receipt")
         if Path(record["condition"]).name != record["condition"]:
             raise ValueError("Invalid pressure condition in storage recovery receipt")
+        allowed_errors = {
+            "Reference not written to packed storage before valve trigger",
+            "Final valve guard missed nominal target by >1 s; no valve burst",
+        }
+        if record.get("failure", "Reference not written to packed storage before valve trigger") not in allowed_errors:
+            raise ValueError("Unexpected eligible recovery failure")
         return cls(record)
 
     def applies_to(self, condition):
@@ -45,7 +51,9 @@ class StorageRecovery:
             report = json.loads(data.decode("utf-8-sig"))
             if (
                 not confirmed_unfired(report)
-                or report.get("error") != "Reference not written to packed storage before valve trigger"
+                or report.get("error") != record.get(
+                    "failure", "Reference not written to packed storage before valve trigger"
+                )
                 or report.get("plan", {}).get("probe_delay_ms") != record["probe_delay_ms"]
             ):
                 return None

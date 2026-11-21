@@ -231,7 +231,11 @@ class PressurePreparation:
             time.sleep(.05)
         return False
 
-    def verify_before_valves(self):
+    def refresh_valve_pressure_band(self, db):
+        band, _ = self.band_confirmation
+        band.read(db, time.monotonic())
+
+    def verify_before_valves(self, db=None):
         self.healthy_state("AUTO")
         samples = {ch: self.engine.channels[ch].latest.read() for ch in CHANNELS}
         now = time.monotonic()
@@ -244,10 +248,14 @@ class PressurePreparation:
         if any(not in_operating_band(samples[ch].value, self.targets[ch]) for ch in CHANNELS):
             raise PressureTimeout("Pressure left the confirmed band before the valve burst")
         band, duration = self.band_confirmation
-        uri = self.engine.store.db_path.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
-            if band.read(db, now) < duration:
-                raise PressureTimeout("Continuous pressure confirmation expired before the valve burst")
+        if db is None:
+            uri = self.engine.store.db_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as connection:
+                observed_duration = band.read(connection, now)
+        else:
+            observed_duration = band.read(db, now)
+        if observed_duration < duration:
+            raise PressureTimeout("Continuous pressure confirmation expired before the valve burst")
         return {ch: samples[ch].value for ch in CHANNELS}
 
 
@@ -318,7 +326,7 @@ class PressureRecovery:
 
 
 def run_condition(output, archive, stop_file, recipe, target, plan, config, configs, data_dir,
-                  *, capture_pool=None, resume=False, auto_recover=False, recovery_override=None, spool_dir=None):
+                  *, capture_pool=None, resume=False, auto_recover=False, recovery_override=None, spool_dir=None, prefetch_pressure=False):
     output.mkdir(exist_ok=resume)
     engine = core.Engine(configs, data_dir, demo=False)
     pressure = PressurePreparation(recipe, target, engine, output, stop_file, threading.Event())
@@ -347,13 +355,24 @@ def run_condition(output, archive, stop_file, recipe, target, plan, config, conf
                 if shutil.disk_usage(folder.parent).free < needed:
                     raise RuntimeError(f"Capture needs {needed / 1e9:.1f} GB free before the next delay")
             dg = SeparatedDG(dg_settings["host"], dg_settings["port"], trial_count=trials)
-            return run_continuous.execute(
-                folder, camera_config, dg, trial_count=trials, probe_delay_ms=offset,
-                check_pressure=lambda: pressure.check(active=True),
-                before_valves=pressure.verify_before_valves,
-                **reference_option,
-                **({"spool_dir": spool_dir} if spool_dir is not None else {}),
+            capture_options = dict(
+                trial_count=trials, probe_delay_ms=offset,
+                check_pressure=lambda: pressure.check(active=True), **reference_option,
             )
+            if spool_dir is not None:
+                capture_options["spool_dir"] = spool_dir
+            if not prefetch_pressure:
+                return run_continuous.execute(
+                    folder, camera_config, dg, before_valves=pressure.verify_before_valves, **capture_options,
+                )
+            uri = pressure.engine.store.db_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+                return run_continuous.execute(
+                    folder, camera_config, dg,
+                    prepare_valves=lambda: pressure.refresh_valve_pressure_band(db),
+                    before_valves=lambda: pressure.verify_before_valves(db),
+                    **capture_options,
+                )
 
         return recovery.run(capture, capture_folder=lambda: folder)
 
@@ -430,7 +449,7 @@ def next_condition_cycle(output, archive, plan, *, auto_recover, recovery_overri
 
 
 def run_supervised_condition(output, archive, stop_file, recipe, target, plan, config,
-                             configs, data_dir, *, capture_pool, auto_recover, recovery_override=None, spool_dir=None):
+                             configs, data_dir, *, capture_pool, auto_recover, recovery_override=None, spool_dir=None, prefetch_pressure=False):
     """Restart only after receipt checks, preserving the failed capture in place."""
     journal = output / "automatic_restarts.json"
     while True:
@@ -447,6 +466,7 @@ def run_supervised_condition(output, archive, stop_file, recipe, target, plan, c
                 resume=resume, auto_recover=auto_recover, capture_pool=capture_pool,
                 **({"recovery_override": recovery_override} if recovery_override is not None else {}),
                 **({"spool_dir": spool_dir} if spool_dir is not None else {}),
+                **({"prefetch_pressure": True} if prefetch_pressure else {}),
             )
         except (CameraError, core.ControlError, OSError, RuntimeError) as exc:
             if not auto_recover or isinstance(exc, InterruptedError) or stop_file.exists():
@@ -497,7 +517,9 @@ def main(argv=None):
                         help="Allow one automatic restart per conclusively unfired or unstarted cycle")
     parser.add_argument("--spool-dir", type=Path,
                         help="Fast second volume for one camera's temporary packed stream")
-    parser.add_argument("--storage-recovery", type=Path,
+    parser.add_argument("--prefetch-pressure", action="store_true",
+                        help="Read committed pressure samples during the reference window")
+    parser.add_argument("--storage-recovery", "--handoff-recovery", type=Path,
                         help="One-use verified unfired recovery receipt after changing storage")
     args = parser.parse_args(argv)
     if args.storage_recovery and not (args.output and args.resume and args.auto_recover and args.spool_dir):
@@ -585,6 +607,8 @@ def main(argv=None):
             options = {"auto_recover": args.auto_recover} if supervised else {}
             if spool_dir is not None:
                 options["spool_dir"] = spool_dir
+            if args.prefetch_pressure:
+                options["prefetch_pressure"] = True
             if storage_recovery is not None and storage_recovery.applies_to(output / folder):
                 options["recovery_override"] = storage_recovery.match
             result = runner(
