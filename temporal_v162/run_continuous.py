@@ -11,6 +11,7 @@ from .archive_storage import atomic_json
 from .dg_separated import synchronize_valve_timing
 from .packed_storage import FRAME_LEDGER, PACKED_FILE, PACKED_HEIGHT, PACKED_WIDTH, PackedWriter
 from .shared import MeasuredQueue,stamp
+from .split_packed_storage import SplitPackedWriter
 
 FPS=60
 DEFAULT_REFERENCE_SECONDS=60.
@@ -66,7 +67,7 @@ def plan(trial_count=TRIAL_COUNT,probe_delay_ms=0.,reference_seconds=DEFAULT_REF
 
 def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
             frame_count=None,reference_frames=None,reference_seconds=DEFAULT_REFERENCE_SECONDS,prepare_margin=10.,
-            trial_count=TRIAL_COUNT,probe_delay_ms=0.,*,check_pressure=None,before_valves=None):
+            trial_count=TRIAL_COUNT,probe_delay_ms=0.,*,check_pressure=None,before_valves=None,spool_dir=None):
     timing=dict(cfg.get('dg', {}), **timing_for_offset(probe_delay_ms))
     capture_plan=plan(trial_count,probe_delay_ms,reference_seconds,reference_frames=reference_frames)
     frame_count=capture_plan['expected_frames_per_camera'] if frame_count is None else frame_count
@@ -82,7 +83,10 @@ def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
     report=dict(plan=capture_plan,status='preparing',config=cfg,started=stamp(),hardware_output_edges_measured=False)
     report['raw_storage'] = dict(format='Mono12Packed', file=PACKED_FILE, ledger=FRAME_LEDGER,
                                  size_bytes=None, finalized=False)
-    spool = PackedWriter(root)
+    spool = PackedWriter(root) if spool_dir is None else SplitPackedWriter(root, spool_dir)
+    if spool_dir is not None:
+        report['raw_storage']['capture_spool'] = str(spool.scratch)
+        report['raw_storage']['frame_order'] = 'camera_role_then_index'
     counts=dict.fromkeys(IDS,0);errors=[];stop=threading.Event();done=threading.Event()
     pair=None;writer=None;failure=None;opened=False
     def health():
@@ -201,7 +205,7 @@ def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
         if writer is None or not writer.is_alive():
             try:
                 spool.close()
-                report['raw_storage'].update(size_bytes=spool.offset, finalized=True)
+                report['raw_storage'].update(size_bytes=spool.offset, finalized=spool_dir is None)
             except Exception as exc:
                 errors.append('Packed storage finalization: '+repr(exc))
         # Never change a running valve cycle. An already-started finite burst
@@ -221,9 +225,21 @@ def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
         report['dg_trace']=list(dg.trace)
         try:dg.close()
         except Exception as exc:errors.append('DG close: '+repr(exc))
+        if spool_dir is not None and not any(
+                item.startswith(('Packed storage finalization:', 'Writer failed to stop')) for item in errors):
+            try:
+                spool.publish()
+                report['raw_storage']['finalized'] = True
+            except Exception as exc:
+                errors.append('Packed storage publish: '+repr(exc))
         report.update(saved=counts,errors=errors,finished=stamp(),original_timestamps_preserved=True)
         if errors:report['status']='failed'
         atomic_json(root/'run_report.json',report)
+        if spool_dir is not None and report['raw_storage']['finalized']:
+            try:
+                spool.remove_redundant_scratch()
+            except OSError as exc:
+                print(f'SCRATCH_CLEANUP_WARNING {spool.scratch}: {exc}', flush=True)
     if failure:raise failure
     if errors:raise RuntimeError('; '.join(errors))
     return report

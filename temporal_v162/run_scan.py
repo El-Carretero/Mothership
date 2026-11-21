@@ -133,7 +133,7 @@ def read_scan_checkpoint(root, plan, archive_root, routed):
     return state
 
 
-def next_routed_cycle(root, plan, archive_root, *, allow_unfired=False):
+def next_routed_cycle(root, plan, archive_root, *, allow_unfired=False, recovery_override=None):
     """Return the first remaining cycle after validating its predecessor receipts."""
     if not root.exists():
         return 1
@@ -155,7 +155,8 @@ def next_routed_cycle(root, plan, archive_root, *, allow_unfired=False):
             report = json.loads((run/'run_report.json').read_text(encoding='utf-8'))
             verify_saved_capture(run, report, plan, offset)
         elif (classification == 'unfired' and index == len(entries)
-              and entry.get('capture_status') == 'started' and not entry.get('prior_attempts')):
+              and entry.get('capture_status') == 'started'
+              and (not entry.get('prior_attempts') or (recovery_override and recovery_override(entry)))):
             pending = index
         else:
             raise RuntimeError(f'Cycle {index} is unavailable or its safe retry was consumed: {run}')
@@ -163,7 +164,8 @@ def next_routed_cycle(root, plan, archive_root, *, allow_unfired=False):
 
 
 def execute_scan(root, plan, *, capture_fn, resume=False,
-                 archive_root=DEFAULT_ARCHIVE_ROOT, select_folder=None, recover_unfired=False):
+                 archive_root=DEFAULT_ARCHIVE_ROOT, select_folder=None, recover_unfired=False,
+                 recovery_override=None):
     root=Path(root)
     if recover_unfired and select_folder is None:
         raise ValueError('Automatic unfired recovery requires routed capture')
@@ -193,7 +195,8 @@ def execute_scan(root, plan, *, capture_fn, resume=False,
             if select_folder is not None and entry and classification == 'new':
                 raise RuntimeError(f'Recorded capture is unavailable and is not retriggered: {run}')
             if classification == 'unfired':
-                if not resume or entry.get('prior_attempts'):
+                if not resume or (entry.get('prior_attempts') and not (
+                    recovery_override and recovery_override(entry))):
                     raise RuntimeError(f'Safe retry already consumed for cycle {i+1}: {run}')
                 classification = 'new'
             if classification=='new':
@@ -212,9 +215,14 @@ def execute_scan(root, plan, *, capture_fn, resume=False,
                             state['cycles'].append(entry)
                         elif recover_unfired and entry.get('path'):
                             failed = Path(entry['path'])
-                            if entry.get('prior_attempts') or classify_existing(failed, allow_unfired=True) != 'unfired':
+                            prior = entry.get('prior_attempts', [])
+                            override = recovery_override(entry) if prior and recovery_override else None
+                            if ((prior and not override)
+                                    or classify_existing(failed, allow_unfired=True) != 'unfired'):
                                 raise RuntimeError(f'Previous attempt could not be safely replaced: {failed}')
-                            entry['prior_attempts'] = [dict(path=str(failed), capture_status='unfired')]
+                            if override:
+                                entry['recovery_override'] = dict(override, replacement_path=str(run))
+                            entry['prior_attempts'] = [*prior, dict(path=str(failed), capture_status='unfired')]
                         entry.update(path=str(run),capture_status='started')
                         atomic_json(state_path,state)
                         return run

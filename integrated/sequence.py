@@ -25,6 +25,7 @@ from temporal_v162.run_scan import (
 from .capture_storage import CaptureDrivePool, DEFAULT_CAPTURE_DRIVES, DRIVE_RESERVE_BYTES, pressure_label
 from .pressure_band import OPERATING_ERROR_MBAR, RecordedPressureBand, in_operating_band
 from .pressure_recovery import CalibrationUnavailable, recalibrate
+from .storage_recovery import StorageRecovery
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -317,7 +318,7 @@ class PressureRecovery:
 
 
 def run_condition(output, archive, stop_file, recipe, target, plan, config, configs, data_dir,
-                  *, capture_pool=None, resume=False, auto_recover=False):
+                  *, capture_pool=None, resume=False, auto_recover=False, recovery_override=None, spool_dir=None):
     output.mkdir(exist_ok=resume)
     engine = core.Engine(configs, data_dir, demo=False)
     pressure = PressurePreparation(recipe, target, engine, output, stop_file, threading.Event())
@@ -351,6 +352,7 @@ def run_condition(output, archive, stop_file, recipe, target, plan, config, conf
                 check_pressure=lambda: pressure.check(active=True),
                 before_valves=pressure.verify_before_valves,
                 **reference_option,
+                **({"spool_dir": spool_dir} if spool_dir is not None else {}),
             )
 
         return recovery.run(capture, capture_folder=lambda: folder)
@@ -371,6 +373,8 @@ def run_condition(output, archive, stop_file, recipe, target, plan, config, conf
             scan_options["resume"] = True
         if auto_recover:
             scan_options["recover_unfired"] = True
+        if recovery_override is not None:
+            scan_options["recovery_override"] = recovery_override
         execute_scan(scan, plan, capture_fn=capture_delay, archive_root=archive, **scan_options)
         scan_complete = True
     except PressureUnrecovered as exc:
@@ -409,7 +413,7 @@ def run_condition(output, archive, stop_file, recipe, target, plan, config, conf
     return {"target_mbar": target, "status": status, "skip_reason": skipped}
 
 
-def next_condition_cycle(output, archive, plan, *, auto_recover):
+def next_condition_cycle(output, archive, plan, *, auto_recover, recovery_override=None):
     receipt = read_json(output / "pressure_summary.json")
     if not (
         receipt.get("phase") == "finished"
@@ -419,18 +423,21 @@ def next_condition_cycle(output, archive, plan, *, auto_recover):
         and not receipt.get("shutdown_error")
     ):
         raise core.ControlError(f"MFC stop and controller shutdown were not verified: {output}")
-    return next_routed_cycle(output / "scan", plan, archive, allow_unfired=auto_recover)
+    return next_routed_cycle(
+        output / "scan", plan, archive, allow_unfired=auto_recover,
+        recovery_override=recovery_override,
+    )
 
 
 def run_supervised_condition(output, archive, stop_file, recipe, target, plan, config,
-                             configs, data_dir, *, capture_pool, auto_recover):
+                             configs, data_dir, *, capture_pool, auto_recover, recovery_override=None, spool_dir=None):
     """Restart only after receipt checks, preserving the failed capture in place."""
     journal = output / "automatic_restarts.json"
     while True:
         if stop_file.exists():
             raise InterruptedError("Sequence stop requested")
         resume = output.exists()
-        if resume and next_condition_cycle(output, archive, plan, auto_recover=auto_recover) is None:
+        if resume and next_condition_cycle(output, archive, plan, auto_recover=auto_recover, recovery_override=recovery_override) is None:
             return {"target_mbar": target, "status": "complete", "skip_reason": None}
         reason = None
         failure = None
@@ -438,6 +445,8 @@ def run_supervised_condition(output, archive, stop_file, recipe, target, plan, c
             result = run_condition(
                 output, archive, stop_file, recipe, target, plan, config, configs, data_dir,
                 resume=resume, auto_recover=auto_recover, capture_pool=capture_pool,
+                **({"recovery_override": recovery_override} if recovery_override is not None else {}),
+                **({"spool_dir": spool_dir} if spool_dir is not None else {}),
             )
         except (CameraError, core.ControlError, OSError, RuntimeError) as exc:
             if not auto_recover or isinstance(exc, InterruptedError) or stop_file.exists():
@@ -446,7 +455,7 @@ def run_supervised_condition(output, archive, stop_file, recipe, target, plan, c
             reason = f"{type(exc).__name__}: {exc}"
         else:
             if result["status"] == "complete":
-                if next_condition_cycle(output, archive, plan, auto_recover=auto_recover) is not None:
+                if next_condition_cycle(output, archive, plan, auto_recover=auto_recover, recovery_override=recovery_override) is not None:
                     raise core.ControlError("The completed condition is missing capture receipts")
                 return result
             if not auto_recover:
@@ -454,7 +463,7 @@ def run_supervised_condition(output, archive, stop_file, recipe, target, plan, c
             reason = result["skip_reason"]
 
         # The condition runner shuts down both MFCs before the scan can be opened again.
-        pending = next_condition_cycle(output, archive, plan, auto_recover=auto_recover)
+        pending = next_condition_cycle(output, archive, plan, auto_recover=auto_recover, recovery_override=recovery_override)
         if pending is None:
             return {"target_mbar": target, "status": "complete", "skip_reason": None}
         prior = read_json(journal) if journal.exists() else []
@@ -486,12 +495,24 @@ def main(argv=None):
                         help="Resume the same output after verifying cycle and controller shutdown receipts")
     parser.add_argument("--auto-recover", action="store_true",
                         help="Allow one automatic restart per conclusively unfired or unstarted cycle")
+    parser.add_argument("--spool-dir", type=Path,
+                        help="Fast second volume for one camera's temporary packed stream")
+    parser.add_argument("--storage-recovery", type=Path,
+                        help="One-use verified unfired recovery receipt after changing storage")
     args = parser.parse_args(argv)
+    if args.storage_recovery and not (args.output and args.resume and args.auto_recover and args.spool_dir):
+        parser.error("--storage-recovery requires --output, --resume, --auto-recover and --spool-dir")
 
     recipe, plan = load_recipe(args.recipe)
     plan["automatic_capture_retry"] = args.auto_recover
     targets = recipe["pressure_targets_mbar"]
     capture_pool = CaptureDrivePool(DEFAULT_CAPTURE_DRIVES, plan)
+    spool_dir = args.spool_dir.resolve(strict=True) if args.spool_dir else None
+    if spool_dir is not None and (
+            not spool_dir.is_dir() or spool_dir.anchor == capture_pool.drives[0].anchor
+            or shutil.disk_usage(spool_dir).free < capture_pool.required_free_bytes):
+        raise ValueError("Fast spool needs a separate volume with sufficient free space")
+    storage_recovery = StorageRecovery.load(args.storage_recovery, args.output, spool_dir) if args.storage_recovery else None
     emit_json(dict(
         type="plan", execute=args.execute, pressure_targets_mbar=targets, scan=plan,
         valve_outputs=["AB", "CD"],
@@ -562,6 +583,10 @@ def main(argv=None):
             folder = f"pressure_{index:02d}_{label}"
             runner = run_supervised_condition if supervised else run_condition
             options = {"auto_recover": args.auto_recover} if supervised else {}
+            if spool_dir is not None:
+                options["spool_dir"] = spool_dir
+            if storage_recovery is not None and storage_recovery.applies_to(output / folder):
+                options["recovery_override"] = storage_recovery.match
             result = runner(
                 output / folder, archive_root / folder, stop_file,
                 recipe, target, plan, config, configs, args.data_dir, capture_pool=capture_pool, **options,
