@@ -175,8 +175,15 @@ def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
         # can continue after a camera/cancel error; preserve that fact.
         report['dg_last_trigger']=deepcopy(dg.last_trigger)
         report['finite_burst_may_continue_after_failure']=bool(failure and dg.valve_trigger)
+        report['dg_disarmed_before_any_valve_trigger']=False
         if dg.connected and not dg.valve_trigger:
-            try:dg.wait_idle(5);dg.disarm_idle()
+            try:
+                # The completed camera event's END_OF_DELAY is read-to-clear.
+                # Reuse its receipt and let disarm_idle check current BUSY.
+                if report.get('camera_event_completion', {}).get('idle') is not True:
+                    dg.wait_idle(5)
+                dg.disarm_idle()
+                report['dg_disarmed_before_any_valve_trigger']=True
             except Exception as exc:errors.append('DG cleanup: '+repr(exc))
         report['dg_trace']=list(dg.trace);dg.close()
         report.update(saved=counts,errors=errors,finished=stamp(),original_timestamps_preserved=True)
