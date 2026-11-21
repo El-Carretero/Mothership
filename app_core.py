@@ -1309,8 +1309,27 @@ class Engine:
     def _handle(self, action, channel, payload):
         rt = self.channels.get(channel)
         if self.closing and action != "shutdown": raise ControlError("Application is shutting down")
-        if action not in ("stop_all", "shutdown") and rt is None: raise ValidationError("Choose a channel 1..3")
+        if action not in ("stop_all", "shutdown", "sequence_pressure_maps") and rt is None:
+            raise ValidationError("Choose a channel 1..3")
         if action == "connect": self._connect(rt)
+        elif action == "sequence_pressure_maps":
+            mappings = payload["mappings"]
+            if set(mappings) != {1, 2}:
+                raise ValidationError("Both recovery maps are required")
+            for idx, mapping in mappings.items():
+                line = self.channels[idx]
+                if (line.state != "IDLE" or not self.snapshot()[idx]["stop_confirmed"]
+                        or not all(self._fresh(line))):
+                    raise ControlError("Verify both MFC outputs OFF before applying recovery maps")
+                if not isinstance(mapping, EquilibriumMap) or mapping.signature != line.cfg.signature(self.demo):
+                    raise ValidationError(f"CH{idx}: recovery map does not match the channel")
+            for idx, mapping in mappings.items():
+                line = self.channels[idx]
+                line.mapping = mapping
+                line.controller.reset(0.)
+            self.event("INFO", None, "Paired pressure maps applied for this sequence", {
+                str(idx): mapping.points for idx, mapping in mappings.items()
+            })
         elif action == "apply": return self._apply(rt, **payload)
         elif action == "start": self._start(rt)
         elif action == "scan": self._start(rt, True)

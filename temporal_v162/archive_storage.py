@@ -126,9 +126,12 @@ def seal_archive(root,target,settings_hash):
         if p.is_file() and p.name!='archive_complete.json':
             rel=p.relative_to(target).as_posix();safe_file(target,rel)
             files[rel]=dict(bytes=p.stat().st_size,sha256=digest(p))
+    raw_storage = load(root/'run_report.json').get('raw_storage') or {}
+    packed = raw_storage.get('format') == 'Mono12Packed'
     seal=dict(status='complete',source_root=str(root),source_ledger_sha256=digest(root/'continuous/frames.jsonl'),
               settings_sha256=settings_hash,files=files,
-              discarded_after_verification='Local full TIFF stream and full-field intermediate arrays; selected PNG pairs and phase remain')
+              discarded_after_verification='None; the packed source remains in the capture directory' if packed
+              else 'If requested, delete the local full TIFF stream and intermediate arrays after verification')
     atomic_json(target/'archive_complete.json',seal)
     atomic_json(root/'analysis_location.json',dict(archive_root=str(target),analysis_dir=str(target/'analysis_dual'),
                 archive_seal_sha256=digest(target/'archive_complete.json')))
@@ -159,6 +162,9 @@ def local_analysis_dir(root):
 
 def cleanup_local(root,target):
     root=Path(root).resolve();target=Path(target).resolve();state_path=root/'cleanup_state.json'
+    report=load(root/'run_report.json')
+    if (report.get('raw_storage') or {}).get('format') == 'Mono12Packed':
+        raise ValueError('Cleanup is only available for legacy TIFF captures')
     state=load(state_path) if state_path.exists() else None
     seal=verify_archive(root,target,full=not(state and state.get('status')=='complete'))
     seal_hash=digest(target/'archive_complete.json')
@@ -168,7 +174,7 @@ def cleanup_local(root,target):
                 archive_seal_sha256=seal_hash))
     if state and state['status']=='complete':return state
     rows=[json.loads(x) for x in (root/'continuous/frames.jsonl').read_text(encoding='utf-8').splitlines()]
-    expected_frames=int(load(root/'run_report.json')['plan']['expected_frames_per_camera'])
+    expected_frames=int(report['plan']['expected_frames_per_camera'])
     if len(rows)!=2*expected_frames:raise ValueError('Cleanup ledger incomplete')
     raw=[]
     for role in ROLES:

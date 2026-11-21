@@ -13,6 +13,7 @@ import shutil
 import numpy as np
 from .analyze_continuous_roi import load_rows,read_verified,stats,save_json
 from .local_phase import LocalFourier
+from .raw_frames import is_packed_row
 from .refresh_match import RefreshMatcher
 from .roi_match import phase_difference,region_rms
 
@@ -62,7 +63,8 @@ def process_role(root,out,role,rows,report,settings,ledger_hash):
     cfg=settings[role];first=read_verified(root,rows[0]);ex=LocalFourier(first,settings['sigma_px'])
     amp=max(3.,.15*float(np.percentile(abs(ex.field(first)),75)))
     fields_file=folder/'complex_fields.npy';extract_receipt=folder/'extraction_complete.json'
-    train_count=min(2400,nref)
+    train_count=min(2400,2*nref//3)
+    if train_count < 1:raise ValueError('Reference needs training and holdout frames')
     if extract_receipt.exists():
         e=json.loads(extract_receipt.read_text())
         if e['source_ledger_sha256']!=ledger_hash or e['settings_sha256']!=settings_hash:
@@ -165,11 +167,17 @@ def process_role(root,out,role,rows,report,settings,ledger_hash):
     save_json(done,summary);return summary
 
 def main(root,settings_path=None,archive_root=DEFAULT_ARCHIVE_ROOT,delete_local=False):
-    root=Path(root).resolve();settings_path=Path(settings_path) if settings_path else HERE/'dual_analysis_settings.json'
+    root=Path(root).resolve()
+    use_recorded_reference=settings_path is None
+    settings_path=Path(settings_path) if settings_path else HERE/'dual_analysis_settings.json'
     settings=json.loads(settings_path.read_text(encoding='utf-8'))
     report=json.loads((root/'run_report.json').read_text(encoding='utf-8'))
     if report['status']!='complete' or report.get('errors'):raise ValueError('Capture did not complete')
     rows,timing=load_rows(root,report);ledger_hash=hashlib.sha256((root/'continuous/frames.jsonl').read_bytes()).hexdigest()
+    if delete_local and any(is_packed_row(role_rows[0]) for role_rows in rows.values()):
+        raise ValueError('Keep the packed original and omit --delete-local-after-archive')
+    if use_recorded_reference:
+        settings['reference_frames']=report['plan']['reference_frames']
     target=archive_path(root,archive_root)
     lock=root/'DUAL_ANALYSIS_LOCK';fd=os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY);os.close(fd)
     started=time.monotonic()
@@ -210,7 +218,9 @@ def main(root,settings_path=None,archive_root=DEFAULT_ARCHIVE_ROOT,delete_local=
     finally:lock.unlink()
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('root',type=Path);p.add_argument('--settings',type=Path)
+    p=argparse.ArgumentParser(description='Analyze a completed capture and verify an offline analysis archive.')
+    p.add_argument('root',type=Path,help='Completed delay directory containing run_report.json')
+    p.add_argument('--settings',type=Path)
     p.add_argument('--archive-root',type=Path,default=Path(DEFAULT_ARCHIVE_ROOT))
-    p.add_argument('--delete-local-after-archive',action='store_true')
+    p.add_argument('--delete-local-after-archive',action='store_true',help='Legacy TIFF capture cleanup only')
     a=p.parse_args();main(a.root,a.settings,a.archive_root,a.delete_local_after_archive)

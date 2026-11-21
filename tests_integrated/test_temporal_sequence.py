@@ -10,7 +10,7 @@ from dualcam.config import default_config
 from dualcam.dg645 import CHANNELS, DG645Error
 from integrated import sequence
 from temporal_v162.dg_separated import SeparatedDG
-from temporal_v162.run_scan import make_plan
+from temporal_v162.run_scan import capture_capacity, execute_scan, make_plan, packed_bytes_per_cycle
 from tests_dualcam.test_dg645 import FakeSocket, Instrument
 
 
@@ -31,6 +31,22 @@ class BurstInstrument(Instrument):
 
 
 class TemporalRoutingTests(unittest.TestCase):
+    def test_pc06_uses_the_validated_two_camera_capture_settings(self):
+        cfg = default_config()
+        for camera in cfg["cameras"]:
+            camera["id"] = sequence.run_continuous.IDS[camera["role"]]
+        configured = sequence.run_continuous.config_for_ids(cfg)
+        self.assertEqual(
+            {camera["role"]: camera["id"] for camera in configured["cameras"]},
+            sequence.run_continuous.IDS,
+        )
+        for camera in configured["cameras"]:
+            self.assertEqual(camera["pixel_format"], "Mono12Packed")
+            self.assertEqual(camera["exposure_us"], 35.)
+            self.assertEqual(camera["gain_db"], 0.)
+            self.assertFalse(camera["auto_pack_12bit"])
+        self.assertEqual(configured["acquisition"]["fps"], 60)
+
     def test_dual_valve_edges_follow_each_scan_offset(self):
         for offset_ms in (0.0, 0.5, 16.0):
             with self.subTest(offset_ms=offset_ms):
@@ -100,7 +116,7 @@ class TemporalRoutingTests(unittest.TestCase):
 
 
 class PressureHandoffTests(unittest.TestCase):
-    def run_two_delays(self, analysis_ok):
+    def run_two_delays(self, storage_ok):
         events = []
         engine = Mock(close_error=None)
         engine.closed.is_set.return_value = True
@@ -115,8 +131,11 @@ class PressureHandoffTests(unittest.TestCase):
             events.append(("camera start", probe_delay_ms))
             check_pressure()
             before_valves()
+            if not storage_ok:
+                raise OSError("Packed write failed")
             events.append(("valve burst", probe_delay_ms))
             path.mkdir()
+            (path / "frames.packed").write_bytes(b"raw capture")
             report = {
                 "status": "complete",
                 "errors": [],
@@ -124,11 +143,6 @@ class PressureHandoffTests(unittest.TestCase):
             }
             (path / "run_report.json").write_text(json.dumps(report), encoding="utf-8")
             return report
-
-        def analyze(path, archive_root):
-            events.append("archive verification")
-            return {"status": "complete", "archive_root": str(archive_root),
-                    "cleanup": {"status": "complete" if analysis_ok else "failed"}}
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -141,29 +155,60 @@ class PressureHandoffTests(unittest.TestCase):
                 patch.object(sequence.core, "Engine", return_value=engine),
                 patch.object(sequence, "PressurePreparation", return_value=pressure),
                 patch.object(sequence.run_continuous, "execute", side_effect=capture),
-                patch("temporal_v162.run_scan.perform_analysis", side_effect=analyze),
+                patch("temporal_v162.analyze_dual.main", side_effect=AssertionError("Unexpected analysis")),
                 patch.object(sequence.shutil, "disk_usage", return_value=Mock(free=10**12)),
             ):
                 args = (
                     root / "pressure", root / "archive", root / "STOP_REQUESTED",
                     {"recover_seconds": 1.0}, 500.0, plan, config, [], root,
                 )
-                if analysis_ok:
+                if storage_ok:
                     sequence.run_condition(*args)
+                    state = sequence.read_json(root / "pressure" / "scan" / "scan_state.json")
+                    self.assertEqual([row["analysis_status"] for row in state["cycles"]], ["deferred", "deferred"])
+                    for row in state["cycles"]:
+                        self.assertEqual((Path(row["path"]) / "frames.packed").read_bytes(), b"raw capture")
+                    self.assertFalse((root / "archive").exists())
                 else:
-                    with self.assertRaisesRegex(RuntimeError, "Verified archive"):
+                    with self.assertRaisesRegex(OSError, "Packed write failed"):
                         sequence.run_condition(*args)
         return events
 
-    def test_archive_then_delay_change_with_pressure_held(self):
+    def test_saved_packed_capture_then_delay_change_with_pressure_held(self):
         self.assertEqual(self.run_two_delays(True), [
             "pressure stable", ("camera start", 0.0), "pressure gate", ("valve burst", 0.0),
-            "archive verification", ("recheck", 1.0), ("camera start", 0.5), "pressure gate",
-            ("valve burst", 0.5), "archive verification", "MFC stop", "shutdown",
+            ("recheck", 1.0), ("camera start", 0.5), "pressure gate",
+            ("valve burst", 0.5), "MFC stop", "shutdown",
         ])
 
-    def test_failed_archive_stops_mfc_without_advancing_delay(self):
+    def test_failed_packed_write_stops_mfc_without_advancing_delay(self):
         self.assertEqual(self.run_two_delays(False), [
-            "pressure stable", ("camera start", 0.0), "pressure gate", ("valve burst", 0.0),
-            "archive verification", "MFC stop", "shutdown",
+            "pressure stable", ("camera start", 0.0), "pressure gate", "MFC stop", "shutdown",
         ])
+
+
+class DeferredScanTests(unittest.TestCase):
+    def test_reserve_accumulates_all_captures(self):
+        plan = make_plan(cycles=3, trials=1)
+        self.assertEqual(capture_capacity(plan)["local_bytes"],
+                         3 * packed_bytes_per_cycle(plan) + sequence.LOCAL_RESERVE)
+
+    def test_completed_capture_is_not_retriggered_on_resume(self):
+        plan = make_plan(cycles=1, trials=1)
+        report = {"status": "complete", "errors": [], "plan": {
+            "valve_burst_count": 1, "probe_delay_ms": 0.0,
+        }}
+
+        def capture(folder, trials, offset):
+            folder.mkdir()
+            (folder / "run_report.json").write_text(json.dumps(report), encoding="utf-8")
+            return report
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "scan"
+            first = execute_scan(root, plan, capture_fn=capture)
+            self.assertEqual(first["cycles"][0]["analysis_status"], "deferred")
+            replay = Mock(side_effect=AssertionError("Unexpected second trigger"))
+            result = execute_scan(root, plan, capture_fn=replay, resume=True)
+            replay.assert_not_called()
+            self.assertEqual(result["status"], "complete")

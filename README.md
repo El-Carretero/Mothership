@@ -82,4 +82,4 @@ The initial integration passed **190 checks**, with **18 skipped** because of mi
 
 ## Pressure-controlled Temporal scan
 
-`run_sequence.bat` prints the scan plan. The pressure preparation uses the registered Mothership flow maps and both CPT readings. Acquisition and analysis follow Temporal v1.6.2, with a 60 s reference and 50 paired AB/CD valve pulses for each delay. See the [sequence and storage instructions](docs/Temporal_Sequence_KO.md).
+`run_sequence.bat` prints the scan plan. The pressure preparation uses the registered Mothership flow maps and both CPT readings. Temporal acquisition stores the cameras' native Mono12Packed payloads for each delay and retains the complete raw stream. Use the separate offline analysis command when the data are ready to process. See the [sequence and storage instructions](docs/Temporal_Sequence_KO.md).

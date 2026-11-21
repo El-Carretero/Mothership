@@ -4,10 +4,11 @@ No acquisition or instrument API is imported. Raw hashes of BOTH cameras are
 checked. No gas-region matching, piston/plane subtraction, or density claim.
 """
 from pathlib import Path
-import argparse,json,csv,hashlib,time,sys,os
+import argparse,json,csv,time,os
 import numpy as np
-import tifffile
 from .phase_extractor import PhaseExtractor
+from .packed_storage import FRAME_LEDGER, PACKED_FILE
+from .raw_frames import frame_bytes, read_frame as read_verified, validate_packed_ledger
 from .roi_match import BackgroundBank,roi_masks,feature_indices,phase_difference,region_rms,RECTS
 
 def save_json(path,data):
@@ -15,10 +16,16 @@ def save_json(path,data):
 def stats(a):
     a=np.asarray(a,float);a=a[np.isfinite(a)]
     return dict(n=len(a),median=float(np.median(a)),p95=float(np.percentile(a,95)),maximum=float(a.max())) if len(a) else dict(n=0)
-def checksum(a):
-    h=hashlib.sha256();h.update(str(a.dtype).encode());h.update(json.dumps(list(a.shape)).encode());h.update(np.ascontiguousarray(a).tobytes());return h.hexdigest()
 def load_rows(root,report):
-    allrows=[json.loads(s) for s in (root/'continuous'/'frames.jsonl').read_text(encoding='utf-8').splitlines()]
+    allrows=[json.loads(s) for s in (root/FRAME_LEDGER).read_text(encoding='utf-8').splitlines()]
+    declared = report.get('raw_storage') or {}
+    packed_bytes = validate_packed_ledger(root, allrows, required=declared.get('format') == 'Mono12Packed')
+    if packed_bytes is not None and (
+            declared.get('format') != 'Mono12Packed' or declared.get('file') != PACKED_FILE
+            or declared.get('ledger') != FRAME_LEDGER or declared.get('size_bytes') != packed_bytes
+            or declared.get('finalized') is not True):
+        raise ValueError('Mono12Packed run report disagrees with its frame ledger')
+    if len(allrows)!=2*report['plan']['expected_frames_per_camera']:raise ValueError('Frame count in ledger differs from the capture plan')
     roles={};timing={}
     for role,cid in {'mach_zehnder':'DEV_000F314F18CA','nomarski':'DEV_000F314F2871'}.items():
         rows=[r for r in allrows if r['role']==role];n=report['plan']['expected_frames_per_camera']
@@ -34,11 +41,6 @@ def load_rows(root,report):
             interval_min_s=float(dt.min()),interval_max_s=float(dt.max()),frame_id_gaps=0,timestamp_gaps=0)
         roles[role]=rows
     return roles,timing
-def read_verified(root,row):
-    a=tifffile.imread(root/row['file'])
-    if a.shape!=(580,780) or a.dtype!=np.uint16 or a.max()>4095:raise ValueError('Unexpected raw format')
-    if checksum(a)!=row['sha256_pixels']:raise ValueError('Pixel checksum: '+row['file'])
-    return a
 def main(root):
     started=time.monotonic();report=json.loads((root/'run_report.json').read_text(encoding='utf-8'))
     if report['status']!='complete':raise ValueError('Capture is not complete; no successful-cycle analysis')
@@ -51,7 +53,7 @@ def main(root):
     for role in ('mach_zehnder','nomarski'):
         saturation=0
         for i,row in enumerate(rows[role]):
-            a=read_verified(root,row);saturation+=int(np.count_nonzero(a>=4095));raw_bytes+=(root/row['file']).stat().st_size
+            a=read_verified(root,row);saturation+=int(np.count_nonzero(a>=4095));raw_bytes+=frame_bytes(root,row)
             if role=='mach_zehnder':
                 fields[i]=ex.field(a)
                 if i<train:good+=np.abs(fields[i])>=amp
@@ -79,11 +81,11 @@ def main(root):
         fixed=phase_difference(q,z0);fixed[~dyn]=np.nan;fixed_rms[start:end]=region_rms(fixed,central)
         bg_support[start:end]=support;quality[start:end]=(support>=.95)&(bg_rms[start:end]<=threshold)
         if (start-nref)//128%16==0:print('MATCH '+json.dumps(dict(processed=end-nref,total=n-nref)),flush=True)
-    phase_out.flush();nominal=np.arange(n)/60.;origin=float(report['valve_origin_nominal_s'])
+    phase_out.flush();nominal=np.arange(n)/60.;schedule=report['valve_schedule']
     trial_rows=[];maps=[];traces=[];ttraces=[];all_pre=[];all_pulse=[];all_recovery=[];examples={}
     windows={'pre':(-.4,-.1),'pulse':(.016,.1001),'recovery':(.8,1.0)}
-    for t in range(100):
-        opening=origin+1+t*2.1;relative=nominal-opening
+    for t,event in enumerate(schedule):
+        opening=float(event['open_nominal_s']);relative=nominal-opening
         indices=np.flatnonzero((relative>=-1)&(relative<1.1))
         if len(indices)!=126:raise ValueError('Trial does not have 126 nominal frames')
         groups={k:np.flatnonzero((relative>=lo)&(relative<hi)) for k,(lo,hi) in windows.items()}
@@ -96,11 +98,11 @@ def main(root):
             recovery_central_rms_rad=float(np.sqrt(np.mean(central_rms[rec]**2))),pulse_frames=len(pulse)))
         mid=indices[np.argmin(np.abs(relative[indices]-.05))];maps.append(np.asarray(phase_out[mid-nref]).copy())
         traces.append(np.stack([central_rms[indices],fixed_rms[indices],bg_rms[indices],quality[indices]],axis=0));ttraces.append(relative[indices])
-        if t in (0,49,99):
+        if t in (0,(len(schedule)-1)//2,len(schedule)-1):
             for label,position in [('pre',-.15),('pulse',.05),('recovery',.9)]:
                 k=indices[np.argmin(np.abs(relative[indices]-position))]
                 examples[f'trial{t+1}_{label}_phase']=np.asarray(phase_out[k-nref]).copy()
-                examples[f'trial{t+1}_{label}_raw']=tifffile.imread(root/mz[k]['file'])
+                examples[f'trial{t+1}_{label}_raw']=read_verified(root,mz[k])
                 examples[f'trial{t+1}_{label}_reference_index']=np.array(chosen[k])
     with (out/'trial_metrics.csv').open('w',newline='',encoding='utf-8') as f:
         w=csv.DictWriter(f,fieldnames=list(trial_rows[0]));w.writeheader();w.writerows(trial_rows)
@@ -122,7 +124,7 @@ def main(root):
         frame_groups={k:dict(frames=len(v),central_rms=stats(central_rms[v]),fixed_reference_rms=stats(fixed_rms[v]),background_rms=stats(bg_rms[v]),background_pass_fraction=float(quality[v].mean())) for k,v in groups.items()},
         trial_pre_rms=stats([r['pre_central_rms_rad'] for r in trial_rows]),trial_pre_fixed_rms=stats([r['pre_fixed_rms_rad'] for r in trial_rows]),
         raw_verified_frames=verified,raw_verified_bytes=raw_bytes,raw_saturated_pixels=saturated,camera_timing=timing,
-        dg_master_commands=sum(s=='> *TRG' for s in report['dg_trace']),configured_valve_pulses=100,valve_completion=report['valve_completion'],
+        dg_master_commands=sum(s=='> *TRG' for s in report['dg_trace']),configured_valve_pulses=len(schedule),valve_completion=report['valve_completion'],
         handoff_lateness_host_s=report['handoff_lateness_host_s'],queue_high_water=report['queue_high_water'],time_axis='User-selected nominal index/60; original camera timestamps retained',
         limitations=['Actual output pulse edges and valve opening were not independently measured.',
         'The ~60 s handoff between two DG commands is PC scheduled.',

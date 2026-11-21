@@ -1,5 +1,7 @@
 """Confirm uninterrupted pressure agreement from recorded CPT samples."""
 
+from collections.abc import Mapping
+
 
 OPERATING_ERROR_MBAR = 1.3
 
@@ -10,7 +12,7 @@ def in_operating_band(value, target, tolerance=OPERATING_ERROR_MBAR):
 
 class RecordedPressureBand:
     def __init__(self, target, stale, started, tolerance=OPERATING_ERROR_MBAR):
-        self.target = target
+        self.targets = dict(target) if isinstance(target, Mapping) else dict.fromkeys(stale, target)
         self.stale = stale
         self.tolerance = tolerance
         self.cursor = 0
@@ -28,7 +30,7 @@ class RecordedPressureBand:
             if ch not in self.last or stamp < self.started:
                 continue
             last = self.last[ch]
-            if not in_operating_band(value, self.target, self.tolerance):
+            if not in_operating_band(value, self.targets[ch], self.tolerance):
                 self.first[ch] = None
             elif self.first[ch] is None or (last is not None and stamp-last > self.stale[ch]):
                 self.first[ch] = stamp
