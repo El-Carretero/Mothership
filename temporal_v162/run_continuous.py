@@ -1,0 +1,187 @@
+"""One camera arm/start spanning reference and all configured valve trials.
+
+Nominal 60 Hz is the selected analysis time axis. Original camera timestamps
+remain unchanged. No hardware is accessed without --execute.
+"""
+from pathlib import Path
+from copy import deepcopy
+import json,os,queue,threading,time,traceback
+
+from dualcam.storage import atomic_json,pixel_checksum
+from .dg_separated import synchronize_valve_timing
+from .shared import MeasuredQueue,stamp
+
+FPS=60
+REFERENCE_FRAMES=3600
+TRIAL_COUNT=50
+PERIOD_S=2.1
+FRAME_COUNT=9961  # 60 s reference + 105 s experiment + 1 s acquisition-only tail.
+IDS={'nomarski':'DEV_000F314F2871','mach_zehnder':'DEV_000F314F18CA'}
+TIMING=dict(camera_delay_ms=0.,valve_delay_ms=1000.,valve_width_ms=100.,camera_width_us=20.,
+    camera_amplitude_v=5.,valve_amplitude_v=5.,camera_offset_v=0.,valve_offset_v=0.)
+
+def config_for_ids(cfg,probe_delay_ms=0.):
+    cfg=deepcopy(cfg);by_id={c['id']:c for c in cfg['cameras']}
+    if len(by_id)!=2 or set(by_id)!=set(IDS.values()):raise ValueError('Expected the two physical Manta IDs')
+    cfg['cameras']=[dict(by_id[cid],role=role,pixel_format='Mono12Packed',exposure_us=35.,gain_db=0.,auto_pack_12bit=False) for role,cid in IDS.items()]
+    cfg['dg'] = synchronize_valve_timing(dict(cfg['dg'], **timing_for_offset(probe_delay_ms)))
+    cfg['acquisition'].update(fps=FPS)
+    return cfg
+
+def timing_for_offset(probe_delay_ms):
+    probe_delay_ms=float(probe_delay_ms)
+    if not (0<=probe_delay_ms<=16.6):raise ValueError('probe_delay_ms must be in 0..16.6')
+    timing=dict(TIMING);timing['valve_delay_ms']=1000.-probe_delay_ms
+    return timing
+
+def frames_for_trials(trial_count):
+    if type(trial_count) is not int or not 1<=trial_count<=100:raise ValueError('trial_count must be 1..100')
+    return int(round((60.+trial_count*PERIOD_S+1.)*FPS))+1
+
+def plan(trial_count=TRIAL_COUNT,probe_delay_ms=0.):
+    timing=timing_for_offset(probe_delay_ms)
+    return dict(version='1.5.1',fps=FPS,time_axis='frame_index / 60 (user-selected nominal assumption)',
+        camera_ids=IDS,reference_frames=REFERENCE_FRAMES,reference_nominal_s=60.,
+        camera_configurations=1,camera_arms=1,camera_start_events=1,
+        dg_master_commands=2,valve_burst_count=trial_count,cycle_period_s=PERIOD_S,
+        probe_delay_ms=float(probe_delay_ms),valve_delay_ms=timing["valve_delay_ms"],
+        delay_sign="positive probe delay advances valve opening relative to camera timeline",
+        pre_wait_s=1.,valve_width_s=.1,recovery_s=1.,expected_frames_per_camera=frames_for_trials(trial_count),
+        acquisition_only_tail_s=1.,save_queue_capacity=1024,automatic_retries=0,
+        reference_to_valve_handoff='PC schedules second master command near +60 s; DG schedules the finite valve pulse burst',
+        inactive_outputs='equal paired delays request zero width; electrical suppression not yet measured',
+        pulse_edge_accuracy_verified=False,analysis_reference_policy='MZ overlapping local Fourier; C1/A/B matching; causal pre-valve reference refresh',
+        mz_background_rectangles_xyxy=[[288,28,704,56],[80,420,180,500],[640,420,720,500]])
+
+def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
+            frame_count=None,reference_frames=REFERENCE_FRAMES,reference_seconds=60.,prepare_margin=10.,
+            trial_count=TRIAL_COUNT,probe_delay_ms=0.,*,check_pressure=None,before_valves=None):
+    import tifffile
+    timing=dict(cfg.get('dg', {}), **timing_for_offset(probe_delay_ms))
+    frame_count=frames_for_trials(trial_count) if frame_count is None else frame_count
+    if pair_factory is None:
+        from dualcam.cameras import MantaPair
+        pair_factory=MantaPair
+    root.mkdir(parents=True,exist_ok=False)
+    (root/'ATTEMPT_STARTED.txt').write_text(stamp()+'\nNo automatic retry.\n')
+    raw=root/'continuous';raw.mkdir()
+    for role in IDS:(raw/role).mkdir()
+    report=dict(plan=plan(trial_count,probe_delay_ms),status='preparing',config=cfg,started=stamp(),hardware_output_edges_measured=False)
+    journal=(raw/'frames.jsonl').open('x',encoding='utf-8')
+    counts=dict.fromkeys(IDS,0);errors=[];stop=threading.Event();done=threading.Event()
+    pair=None;writer=None;failure=None;opened=False
+    def health():
+        if (root/'STOP_REQUESTED').exists():raise InterruptedError('STOP_REQUESTED; no further master trigger')
+        if errors:raise RuntimeError(errors[0])
+        if pair is not None:pair.check_errors()
+        if check_pressure is not None:
+            check_pressure()
+    def ledger(name):
+        with (root/('attempt_'+name+'.json')).open('x',encoding='utf-8') as f:
+            json.dump(dict(stage=name,created=stamp(),automatic_retry=False),f);f.flush();os.fsync(f.fileno())
+    def save(frame):
+        role=frame['role'];idx=int(frame['index'])
+        if idx!=counts[role]:raise RuntimeError('Storage index gap')
+        image=frame['image'];path=raw/role/f'{idx:06d}.tiff'
+        with path.open('xb') as f:tifffile.imwrite(f,image,photometric='minisblack',metadata=None)
+        row={k:v for k,v in frame.items() if k!='image'}
+        row.update(camera_id=IDS[role],nominal_time_s=idx/FPS,time_basis='nominal_60Hz',
+            phase='reference' if idx<reference_frames else 'experiment_or_tail',
+            file=path.relative_to(root).as_posix(),sha256_pixels=pixel_checksum(image))
+        journal.write(json.dumps(row,separators=(',',':'))+'\n');counts[role]+=1
+        if sum(counts.values())%120==0:journal.flush()
+    def consume():
+        try:
+            while not stop.is_set() and sum(counts.values())<2*frame_count:
+                try:save(pair.get(timeout=.1))
+                except queue.Empty:continue
+        except BaseException:errors.append(traceback.format_exc());stop.set()
+        finally:done.set()
+    try:
+        health();report['dg_identity']=dg.connect()
+        report['camera_event_config']=dg.configure_camera_start(timing)
+        pair=pair_factory(cfg['cameras'],FPS,frame_count,queue_size=1024);pair._queue=MeasuredQueue(1024)
+        pair.__enter__();opened=True;pair.arm(quiet_seconds=.25)
+        writer=threading.Thread(target=consume,name='continuous-TIFF-writer');writer.start()
+        def start_guard():
+            health();pair.verify_waiting_for_trigger();ledger('camera_start');health();pair.verify_waiting_for_trigger()
+        report['camera_start']=dg.fire_once(before_trigger=start_guard)
+        start=report['camera_start']['sent_monotonic']
+        print('CAMERAS_STARTED_BY_DG '+json.dumps(report['camera_start']),flush=True)
+        report['camera_event_completion']=dg.wait_idle(5)
+        # Camera streaming continues while the DG alone is configured once.
+        report['valve_event_config']=dg.configure_valves(timing)
+        report['status']='reference';atomic_json(root/'run_report.json',report)
+        target=start+reference_seconds
+        next_reference_log=clock()
+        while clock()<target-prepare_margin:
+            health()
+            if clock()>=next_reference_log:
+                print('REFERENCE '+json.dumps(dict(saved=counts,elapsed_s=clock()-start)),flush=True)
+                next_reference_log=clock()+10
+            sleep(min(.05,max(0,target-prepare_margin-clock())))
+        def valve_guard():
+            health()
+            while clock()<target:
+                health();sleep(min(.005,max(0,target-clock())))
+            health()
+            if clock()-target>.25:raise TimeoutError('Valve start missed nominal target by >250 ms; no valve burst')
+            if any(pair.health()['received'][r]<reference_frames for r in IDS):
+                raise RuntimeError('Reference incomplete before valve trigger')
+            ledger('valves');health()
+            if before_valves is not None:
+                report['pressure_before_valve_mbar'] = before_valves()
+            if clock()-target>.25:raise TimeoutError('Trigger ledger missed nominal target; no valve burst')
+        report['valve_start']=dg.fire_once(before_trigger=valve_guard)
+        origin=report['valve_start']['sent_monotonic']-start
+        print('VALVE_BURST_STARTED '+json.dumps(report['valve_start']),flush=True)
+        report['valve_origin_nominal_s']=origin
+        report['handoff_lateness_host_s']=origin-reference_seconds
+        first=timing['valve_delay_ms']/1000.;width=timing['valve_width_ms']/1000.
+        report['valve_schedule']=[dict(trial=i+1,open_nominal_s=origin+first+i*PERIOD_S,close_nominal_s=origin+first+width+i*PERIOD_S) for i in range(trial_count)]
+        report['status']='experiment';atomic_json(root/'run_report.json',report)
+        deadline=start+(frame_count-1)/FPS+15;next_log=clock()
+        while not done.wait(.05):
+            health()
+            if clock()>deadline:raise TimeoutError('Capture frame deadline')
+            if clock()>=next_log:
+                print('CAPTURE '+json.dumps(dict(saved=counts,elapsed_s=clock()-start,queue=pair._queue.qsize())),flush=True)
+                next_log=clock()+10
+        health()
+        if any(counts[r]!=frame_count for r in IDS):raise RuntimeError('Incomplete acquisition')
+        report['valve_completion']=dg.wait_idle(5)
+        dg.disarm_idle();report['status']='complete'
+    except BaseException as exc:
+        failure=exc;report.update(status='failed',error=str(exc),traceback=traceback.format_exc())
+    finally:
+        stop.set()
+        if pair is not None:
+            try:pair.stop()
+            except Exception as exc:errors.append('Camera stop: '+repr(exc))
+        if writer is not None:writer.join(timeout=15)
+        if writer is not None and writer.is_alive():errors.append('Writer failed to stop; process must not be reused')
+        elif pair is not None and not errors:
+            try:
+                for frame in pair.drain_pending():save(frame)
+            except Exception:errors.append(traceback.format_exc())
+        if pair is not None:
+            if opened:
+                try:pair.__exit__(None,None,None)
+                except Exception as exc:errors.append('Camera close: '+repr(exc))
+            report.update(camera_info=pair.info,camera_health=pair.health(),queue_high_water=pair._queue.high_water)
+            errors.extend(pair.health()['errors'])
+        journal.flush();os.fsync(journal.fileno());journal.close()
+        # Never change a running valve cycle. An already-started finite burst
+        # can continue after a camera/cancel error; preserve that fact.
+        report['dg_last_trigger']=deepcopy(dg.last_trigger)
+        report['finite_burst_may_continue_after_failure']=bool(failure and dg.valve_trigger)
+        if dg.connected and not dg.valve_trigger:
+            try:dg.wait_idle(5);dg.disarm_idle()
+            except Exception as exc:errors.append('DG cleanup: '+repr(exc))
+        report['dg_trace']=list(dg.trace);dg.close()
+        report.update(saved=counts,errors=errors,finished=stamp(),original_timestamps_preserved=True)
+        if errors:report['status']='failed'
+        atomic_json(root/'run_report.json',report)
+    if failure:raise failure
+    if errors:raise RuntimeError('; '.join(errors))
+    return report

@@ -1,0 +1,28 @@
+{
+  "version": "1.5.1",
+  "reference_frames": 3600,
+  "sigma_px": 8,
+  "pre_update_window_s": [-0.95, -0.45],
+  "pre_validation_window_s": [-0.4, -0.1],
+  "selection_frozen_before_new_capture": true,
+  "selection_source": "Existing Continuous_C1_Cycle_20261018_run01; Nomarski preflight trial 50 inspected before new capture",
+  "mach_zehnder": {
+    "background_rectangles_xyxy": [[288,28,704,56],[80,420,180,500],[640,420,720,500]],
+    "central_xyxy": [220,120,560,460],
+    "plane": true,
+    "wavelength_nm": 632.8,
+    "path_length_mm": 1.0,
+    "path_length_status": "assumed from previously described 1 mm cell",
+    "density_mode": "conditional_path_average"
+  },
+  "nomarski": {
+    "background_rectangles_xyxy": [[120,120,280,180],[360,120,560,180]],
+    "central_xyxy": [100,230,650,320],
+    "plane": false,
+    "wavelength_nm": null,
+    "shear_xy_pixels": null,
+    "gas_free_reference_ray_confirmed": false,
+    "density_mode": "unavailable_missing_optical_calibration",
+    "background_basis": "Two upper strips separated by >24 px from old-run gas band around sensor y=230..320; no gas-phase fit"
+  }
+}

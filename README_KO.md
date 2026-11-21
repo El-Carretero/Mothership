@@ -88,3 +88,7 @@ CSV 시간은 **PC가 상태를 관측한 시각**입니다. 카메라 노출 �
 개발 실행: `python app.py --demo`. 필요하면 `--data-dir`, `--settings-path`, `--output`, `--open`을 지정합니다.
 2026-11-15 실제 DG645·Manta·CPT·NEX 시험 결과와 제한은 [실장비 시험 보고서](docs/HARDWARE_TEST_20261115_KO.md)를 참조하세요.
 현재 배선은 **2밸브: AB=Valve1, CD=Valve2, EF=Manta1, GH=Manta2**를 선택합니다. 기존 설정은 legacy로 유지되므로 배선을 확인해야 합니다.
+
+## 압력 제어와 Temporal 지연 스캔
+
+`run_sequence.bat`로 실험 계획을 확인할 수 있습니다. Mothership으로 두 CPT 압력을 안정화한 뒤 Temporal v1.6.2의 딜레이별 60초 레퍼런스와 50회 분사를 진행합니다. [실행·저장 절차](docs/Temporal_Sequence_KO.md)를 참고하세요.

@@ -1,0 +1,12 @@
+{
+  "pressure_targets_mbar": [
+    500
+  ],
+  "settle_seconds": 10,
+  "recover_seconds": 1,
+  "pressure_timeout_s": 96,
+  "cycles": 33,
+  "trials": 50,
+  "start_ms": 0,
+  "step_ms": 0.5
+}

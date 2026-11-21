@@ -79,3 +79,7 @@ The initial integration passed **190 checks**, with **18 skipped** because of mi
 ![Pressure and flow control](docs/pressure_view.png)
 
 ![Dual-camera acquisition and analysis](docs/acquisition_view.png)
+
+## Pressure-controlled Temporal scan
+
+`run_sequence.bat` prints the scan plan. The pressure preparation uses the registered Mothership flow maps and both CPT readings. Acquisition and analysis follow Temporal v1.6.2, with a 60 s reference and 50 paired AB/CD valve pulses for each delay. See the [sequence and storage instructions](docs/Temporal_Sequence_KO.md).

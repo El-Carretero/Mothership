@@ -1,0 +1,325 @@
+"""Run Mothership pressure preparation and the Temporal v1.6.2 delay scan."""
+
+import argparse
+from contextlib import closing
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import threading
+import time
+
+import app_core as core
+from dualcam.config import merge_defaults, settings_path
+from dualcam.dg645 import validate_timing
+from temporal_v162 import run_continuous
+from temporal_v162.archive_storage import (
+    DEFAULT_ARCHIVE_ROOT, LOCAL_RESERVE, WORKING_RESERVE,
+    capacity_requirements, check_capacity, raw_reserve,
+)
+from temporal_v162.dg_separated import SeparatedDG
+from temporal_v162.run_scan import execute_scan, make_plan
+
+from .pressure_band import OPERATING_ERROR_MBAR, RecordedPressureBand, in_operating_band
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+CHANNELS = (1, 2)
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def load_recipe(path):
+    recipe = read_json(path)
+    targets = recipe["pressure_targets_mbar"]
+    if not isinstance(targets, list) or not targets:
+        raise ValueError("A list of pressure targets is required")
+    recipe["pressure_targets_mbar"] = [
+        core.number(target, 0.0, name="Pressure target (mbar)") for target in targets
+    ]
+    for name in ("settle_seconds", "recover_seconds", "pressure_timeout_s"):
+        recipe[name] = core.number(recipe[name], 0.1, name=name)
+    if recipe["pressure_timeout_s"] <= max(recipe["settle_seconds"], recipe["recover_seconds"]):
+        raise ValueError("Pressure timeout must exceed the confirmation periods")
+    scan = make_plan(
+        cycles=recipe["cycles"], trials=recipe["trials"],
+        start_ms=recipe["start_ms"], step_ms=recipe["step_ms"],
+    )
+    return recipe, scan
+
+
+def emit_json(event):
+    print(json.dumps(event, ensure_ascii=True, allow_nan=False), flush=True)
+
+
+class PressurePreparation:
+    """Prepare and hold the measured Mothership pressure on both channels."""
+
+    def __init__(self, recipe, target, engine, output, stop_file, cancel):
+        self.recipe = recipe
+        self.target = target
+        self.engine = engine
+        self.output = output
+        self.stop_file = stop_file
+        self.cancel = cancel
+        self.configs = engine.configs[:2]
+        self.report = {
+            "status": "preparing",
+            "target_mbar": {str(ch): target for ch in CHANNELS},
+            "pressure_database": str(engine.store.db_path.resolve()),
+            "pressures_mbar_tolerance": OPERATING_ERROR_MBAR,
+        }
+        self.started_output = False
+        self.band_confirmation = None
+
+    def checkpoint(self, phase, **fields):
+        self.report.update(phase=phase, **fields)
+        core.atomic_json(self.output / "pressure_summary.json", self.report)
+        emit_json(dict(type="pressure", phase=phase, **fields))
+
+    def check(self, active=False):
+        if self.cancel.is_set() or self.stop_file.exists():
+            self.cancel.set()
+            raise core.ControlError("Sequence stop requested")
+        if self.engine.store.failed.is_set() or self.engine.closed.is_set():
+            raise core.ControlError("Pressure recording or control stopped")
+        state = self.engine.snapshot()
+        for ch in CHANNELS:
+            v = state.get(ch,{})
+            if v.get("state") == "FAULT":
+                raise core.ControlError(f"CH{ch}: {v.get('message')}")
+            if active and (v.get("state") != "RUNNING" or v.get("pressure") is None
+                           or v.get("flow_actual") is None):
+                raise core.ControlError(f"CH{ch}: fresh pressure and flow in RUNNING state are required")
+        return state
+
+    def tracking(self, state, commands=None):
+        for c in self.configs:
+            v = state[c.index]
+            ack, actual = v["flow_acknowledged"], v["flow_actual"]
+            if ack is None or abs(actual-ack) > c.flow_tolerance:
+                return False
+            if commands is not None and abs(ack-commands[c.index]) > .25:
+                return False
+        return True
+
+    def requests(self, action, fields=None):
+        commands = fields or {}
+        futures = [self.engine.request(action,ch,**commands.get(ch,{})) for ch in CHANNELS]
+        for future in futures:
+            future.result(timeout=10.)
+
+    def apply(self, mode, flows):
+        self.requests("apply",{ch:dict(mode=mode,target=self.target,manual=flows.get(ch,0.)) for ch in CHANNELS})
+
+    def wait(self, name, seconds, condition, *, active=False):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            state = self.check(active=active)
+            if condition(state):
+                return state
+            time.sleep(.08)
+        raise core.ControlError(f"Timed out waiting for {name}")
+
+    def begin(self):
+        flows = {}
+        for ch in CHANNELS:
+            channel = self.engine.channels[ch]
+            if channel.mapping is None:
+                raise ValueError(f"CH{ch} has no registered pressure map")
+            flows[ch] = channel.mapping.interpolate(self.target)[0]
+        self.checkpoint("connecting", initial_sccm=flows)
+        self.requests("connect")
+        self.wait("both verified zero-flow standby states",30.,lambda s:all(
+            s.get(ch,{}).get("state") == "IDLE" and s[ch]["stop_confirmed"] for ch in CHANNELS))
+        self.apply("MANUAL",{})
+        self.started_output = True
+        self.requests("start")
+        self.wait("both MFC outputs ready",15.,lambda s:all(s.get(ch,{}).get("state") == "RUNNING" for ch in CHANNELS))
+        started = time.monotonic()
+        self.apply("MANUAL",flows)
+        tracking_since = None
+
+        def at_initial_flow(state):
+            nonlocal tracking_since
+            now = time.monotonic()
+            ready = self.tracking(state,flows) and all(state[ch]["pressure"] >= self.target-20. for ch in CHANNELS)
+            tracking_since = (now if tracking_since is None else tracking_since) if ready else None
+            return tracking_since is not None and now-tracking_since >= 1.
+
+        self.wait("initial flow to reach the target region",43.,at_initial_flow,active=True)
+        self.apply("AUTO",{})
+        self.wait_band(self.recipe["settle_seconds"])
+        self.checkpoint("pressure_stable", stabilized_seconds=time.monotonic()-started,
+                        pressure_mbar={ch:self.engine.snapshot()[ch]["pressure"] for ch in CHANNELS})
+
+    def wait_band(self, duration):
+        uri = self.engine.store.db_path.resolve().as_uri()+"?mode=ro"
+        stale = {c.index:c.stale_seconds for c in self.configs}
+        band = RecordedPressureBand(self.target,stale,time.monotonic())
+        with closing(sqlite3.connect(uri,uri=True,timeout=.25)) as db:
+            band.cursor = db.execute("SELECT COALESCE(MAX(id),0) FROM pressure").fetchone()[0]
+            def confirmed(state):
+                now = time.monotonic()
+                if not self.tracking(state) or any(state[ch]["mode"] != "AUTO" for ch in CHANNELS):
+                    band.reset(now)
+                return band.read(db,now) >= duration
+            self.wait(f"both CPT pressures in band for {duration:g} seconds",
+                      self.recipe["pressure_timeout_s"],confirmed,active=True)
+        self.band_confirmation = band,duration
+
+    def stop(self):
+        self.engine.request("stop_all").result(timeout=3.)
+        deadline = time.monotonic()+12.
+        while time.monotonic() < deadline:
+            state = self.engine.snapshot()
+            if all(state.get(ch,{}).get("stop_confirmed") for ch in CHANNELS):
+                return True
+            time.sleep(.05)
+        return False
+
+    def verify_before_valves(self):
+        state = self.check(active=True)
+        samples = {ch: self.engine.channels[ch].latest.read() for ch in CHANNELS}
+        now = time.monotonic()
+        if not self.tracking(state) or any(
+            state[ch]["mode"] != "AUTO"
+            or samples[ch] is None
+            or now - samples[ch].mono > self.configs[ch - 1].stale_seconds
+            or not in_operating_band(samples[ch].value, self.target)
+            for ch in CHANNELS
+        ):
+            raise core.ControlError("Pressure or flow left the band before the valve burst")
+        band, duration = self.band_confirmation
+        uri = self.engine.store.db_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+            if band.read(db, now) < duration:
+                raise core.ControlError("Continuous pressure confirmation expired before the valve burst")
+        return {ch: samples[ch].value for ch in CHANNELS}
+
+
+def run_condition(output, archive, stop_file, recipe, target, plan, config, configs, data_dir):
+    output.mkdir()
+    engine = core.Engine(configs, data_dir, demo=False)
+    pressure = PressurePreparation(recipe, target, engine, output, stop_file, threading.Event())
+    ready_for_first_delay = True
+
+    def capture_delay(folder, trials, offset):
+        nonlocal ready_for_first_delay
+        needed = raw_reserve(plan["expected_frames_per_camera"]) + WORKING_RESERVE + LOCAL_RESERVE
+        if shutil.disk_usage(folder.parent).free < needed:
+            raise RuntimeError(f"Capture needs {needed / 1e9:.1f} GB free before the next delay")
+        pressure.check(active=True)
+        if ready_for_first_delay:
+            ready_for_first_delay = False
+        else:
+            pressure.wait_band(recipe["recover_seconds"])
+        camera_config = run_continuous.config_for_ids(config, offset)
+        dg_settings = camera_config["dg"]
+        dg = SeparatedDG(dg_settings["host"], dg_settings["port"], trial_count=trials)
+        return run_continuous.execute(
+            folder, camera_config, dg, trial_count=trials, probe_delay_ms=offset,
+            check_pressure=lambda: pressure.check(active=True),
+            before_valves=pressure.verify_before_valves,
+        )
+
+    pressure_stopped = False
+    stop_error = None
+    scan_complete = False
+    try:
+        pressure.check()
+        pressure.begin()
+        execute_scan(output / "scan", plan, capture_fn=capture_delay, archive_root=archive)
+        scan_complete = True
+    except BaseException as exc:
+        pressure.report["error"] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        try:
+            if pressure.started_output:
+                pressure_stopped = pressure.stop()
+        except Exception as exc:
+            stop_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            engine.shutdown(timeout=25.0)
+        success = scan_complete and pressure_stopped and engine.closed.is_set() and not engine.close_error
+        pressure.checkpoint(
+            "finished", status="complete" if success else "failed",
+            stop_confirmed_both=pressure_stopped, stop_error=stop_error,
+            engine_closed=engine.closed.is_set(), shutdown_error=engine.close_error,
+        )
+
+    if not success:
+        raise core.ControlError("MFC stop or controller shutdown was not confirmed")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--recipe", type=Path, default=PROJECT / "sequences" / "pc06_500mbar.json")
+    local_camera_settings = PROJECT / "runtime" / "camera_settings.json"
+    local_pressure_data = PROJECT / "runtime" / "laboratory"
+    parser.add_argument(
+        "--settings-path", type=Path,
+        default=local_camera_settings if local_camera_settings.is_file() else settings_path(),
+    )
+    parser.add_argument(
+        "--data-dir", type=Path,
+        default=local_pressure_data if local_pressure_data.is_dir() else core.user_data_dir() / "laboratory",
+    )
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--archive-root", type=Path, default=Path(DEFAULT_ARCHIVE_ROOT))
+    parser.add_argument("--execute", action="store_true")
+    args = parser.parse_args(argv)
+
+    recipe, plan = load_recipe(args.recipe)
+    targets = recipe["pressure_targets_mbar"]
+    total_plan = dict(plan, cycles=plan["cycles"] * len(targets))
+    emit_json(dict(
+        type="plan", execute=args.execute, pressure_targets_mbar=targets, scan=plan,
+        valve_outputs=["AB", "CD"],
+        capacity=capacity_requirements(total_plan),
+        nominal_capture_s=60 + plan["trials_per_cycle"] * plan["period_s"] + 1,
+    ))
+    if not args.execute:
+        return 0
+    if args.output is None:
+        parser.error("--output is required for hardware capture")
+
+    output = args.output.resolve()
+    if output.exists():
+        raise FileExistsError(output)
+    archive_root = args.archive_root.resolve() / output.name
+    config = merge_defaults(read_json(args.settings_path))
+    if config["backend"] != "hardware":
+        raise ValueError("The camera settings must select the installed hardware")
+    if config["dg"]["wiring_profile"] != "dual_valve":
+        raise ValueError("The Temporal sequence requires dual_valve wiring: AB and CD valves, EF and GH cameras")
+    first_capture = run_continuous.config_for_ids(config, plan["probe_delay_offsets_ms"][0])
+    validate_timing(first_capture["dg"])
+    SeparatedDG(config["dg"]["host"], config["dg"]["port"], trial_count=plan["trials_per_cycle"])
+    configs = core.load_configs(args.data_dir / "settings.json")
+    if [cfg.index for cfg in configs if cfg.enabled] != list(CHANNELS):
+        raise ValueError("The recipe requires enabled MFC/CPT channels 1 and 2")
+
+    lock = core.InstanceLock(core.user_data_dir() / "laboratory.lock")
+    try:
+        check_capacity(output, archive_root, total_plan)
+        output.mkdir()
+        core.atomic_json(output / "recipe.json", recipe)
+        stop_file = output / "STOP_REQUESTED"
+        for index, target in enumerate(targets, 1):
+            folder = f"pressure_{index:02d}_{target:g}mbar"
+            run_condition(
+                output / folder, archive_root / folder, stop_file,
+                recipe, target, plan, config, configs, args.data_dir,
+            )
+    finally:
+        lock.close()
+    emit_json(dict(type="result", status="complete", output=str(output), archive_root=str(archive_root)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
