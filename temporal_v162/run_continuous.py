@@ -7,8 +7,9 @@ from pathlib import Path
 from copy import deepcopy
 import json,os,queue,threading,time,traceback
 
-from dualcam.storage import atomic_json,pixel_checksum
+from .archive_storage import atomic_json
 from .dg_separated import synchronize_valve_timing
+from .packed_storage import FRAME_LEDGER, PACKED_FILE, PACKED_HEIGHT, PACKED_WIDTH, PackedWriter
 from .shared import MeasuredQueue,stamp
 
 FPS=60
@@ -48,6 +49,7 @@ def plan(trial_count=TRIAL_COUNT,probe_delay_ms=0.):
         delay_sign="positive probe delay advances valve opening relative to camera timeline",
         pre_wait_s=1.,valve_width_s=.1,recovery_s=1.,expected_frames_per_camera=frames_for_trials(trial_count),
         acquisition_only_tail_s=1.,save_queue_capacity=1024,automatic_retries=0,
+        raw_pixel_format='Mono12Packed',analysis_deferred=True,
         reference_to_valve_handoff='PC schedules second master command near +60 s; DG schedules the finite valve pulse burst',
         inactive_outputs='equal paired delays request zero width; electrical suppression not yet measured',
         pulse_edge_accuracy_verified=False,analysis_reference_policy='MZ overlapping local Fourier; C1/A/B matching; causal pre-valve reference refresh',
@@ -56,18 +58,20 @@ def plan(trial_count=TRIAL_COUNT,probe_delay_ms=0.):
 def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
             frame_count=None,reference_frames=REFERENCE_FRAMES,reference_seconds=60.,prepare_margin=10.,
             trial_count=TRIAL_COUNT,probe_delay_ms=0.,*,check_pressure=None,before_valves=None):
-    import tifffile
     timing=dict(cfg.get('dg', {}), **timing_for_offset(probe_delay_ms))
     frame_count=frames_for_trials(trial_count) if frame_count is None else frame_count
+    pair_options = {}
     if pair_factory is None:
         from dualcam.cameras import MantaPair
         pair_factory=MantaPair
+        pair_options['native_packed_shape'] = (PACKED_HEIGHT, PACKED_WIDTH)
     root.mkdir(parents=True,exist_ok=False)
     (root/'ATTEMPT_STARTED.txt').write_text(stamp()+'\nNo automatic retry.\n')
-    raw=root/'continuous';raw.mkdir()
-    for role in IDS:(raw/role).mkdir()
+    (root/'continuous').mkdir()
     report=dict(plan=plan(trial_count,probe_delay_ms),status='preparing',config=cfg,started=stamp(),hardware_output_edges_measured=False)
-    journal=(raw/'frames.jsonl').open('x',encoding='utf-8')
+    report['raw_storage'] = dict(format='Mono12Packed', file=PACKED_FILE, ledger=FRAME_LEDGER,
+                                 size_bytes=None, finalized=False)
+    spool = PackedWriter(root)
     counts=dict.fromkeys(IDS,0);errors=[];stop=threading.Event();done=threading.Event()
     pair=None;writer=None;failure=None;opened=False
     def health():
@@ -82,14 +86,10 @@ def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
     def save(frame):
         role=frame['role'];idx=int(frame['index'])
         if idx!=counts[role]:raise RuntimeError('Storage index gap')
-        image=frame['image'];path=raw/role/f'{idx:06d}.tiff'
-        with path.open('xb') as f:tifffile.imwrite(f,image,photometric='minisblack',metadata=None)
-        row={k:v for k,v in frame.items() if k!='image'}
-        row.update(camera_id=IDS[role],nominal_time_s=idx/FPS,time_basis='nominal_60Hz',
-            phase='reference' if idx<reference_frames else 'experiment_or_tail',
-            file=path.relative_to(root).as_posix(),sha256_pixels=pixel_checksum(image))
-        journal.write(json.dumps(row,separators=(',',':'))+'\n');counts[role]+=1
-        if sum(counts.values())%120==0:journal.flush()
+        if idx>=frame_count:raise RuntimeError('Unexpected frame after the requested capture')
+        spool.save(frame, dict(camera_id=IDS[role],nominal_time_s=idx/FPS,time_basis='nominal_60Hz',
+                              phase='reference' if idx<reference_frames else 'experiment_or_tail'))
+        counts[role]+=1
     def consume():
         try:
             while not stop.is_set() and sum(counts.values())<2*frame_count:
@@ -100,9 +100,9 @@ def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
     try:
         health();report['dg_identity']=dg.connect()
         report['camera_event_config']=dg.configure_camera_start(timing)
-        pair=pair_factory(cfg['cameras'],FPS,frame_count,queue_size=1024);pair._queue=MeasuredQueue(1024)
+        pair=pair_factory(cfg['cameras'],FPS,frame_count,queue_size=1024,**pair_options);pair._queue=MeasuredQueue(1024)
         pair.__enter__();opened=True;pair.arm(quiet_seconds=.25)
-        writer=threading.Thread(target=consume,name='continuous-TIFF-writer');writer.start()
+        writer=threading.Thread(target=consume,name='continuous-packed-writer');writer.start()
         def start_guard():
             health();pair.verify_waiting_for_trigger();ledger('camera_start');health();pair.verify_waiting_for_trigger()
         report['camera_start']=dg.fire_once(before_trigger=start_guard)
@@ -126,8 +126,11 @@ def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
                 health();sleep(min(.005,max(0,target-clock())))
             health()
             if clock()-target>.25:raise TimeoutError('Valve start missed nominal target by >250 ms; no valve burst')
-            if any(pair.health()['received'][r]<reference_frames for r in IDS):
-                raise RuntimeError('Reference incomplete before valve trigger')
+            while any(counts[r]<reference_frames for r in IDS):
+                health()
+                if clock()-target>.25:
+                    raise RuntimeError('Reference not written to packed storage before valve trigger')
+                sleep(.005)
             ledger('valves');health()
             if before_valves is not None:
                 report['pressure_before_valve_mbar'] = before_valves()
@@ -170,7 +173,12 @@ def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
                 except Exception as exc:errors.append('Camera close: '+repr(exc))
             report.update(camera_info=pair.info,camera_health=pair.health(),queue_high_water=pair._queue.high_water)
             errors.extend(pair.health()['errors'])
-        journal.flush();os.fsync(journal.fileno());journal.close()
+        if writer is None or not writer.is_alive():
+            try:
+                spool.close()
+                report['raw_storage'].update(size_bytes=spool.offset, finalized=True)
+            except Exception as exc:
+                errors.append('Packed storage finalization: '+repr(exc))
         # Never change a running valve cycle. An already-started finite burst
         # can continue after a camera/cancel error; preserve that fact.
         report['dg_last_trigger']=deepcopy(dg.last_trigger)
@@ -185,7 +193,9 @@ def execute(root,cfg,dg,pair_factory=None,clock=time.monotonic,sleep=time.sleep,
                 dg.disarm_idle()
                 report['dg_disarmed_before_any_valve_trigger']=True
             except Exception as exc:errors.append('DG cleanup: '+repr(exc))
-        report['dg_trace']=list(dg.trace);dg.close()
+        report['dg_trace']=list(dg.trace)
+        try:dg.close()
+        except Exception as exc:errors.append('DG close: '+repr(exc))
         report.update(saved=counts,errors=errors,finished=stamp(),original_timestamps_preserved=True)
         if errors:report['status']='failed'
         atomic_json(root/'run_report.json',report)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from copy import deepcopy
+from ctypes import cast, c_void_p, string_at
 import importlib
 import math
 import queue
@@ -293,6 +294,23 @@ def copy_mono_frame(frame, sdk) -> tuple[np.ndarray, str, int]:
     return pixels, fmt, bit_depth
 
 
+def copy_mono12_packed_frame(frame, native, expected_shape):
+    """Copy the owned image span before the capture-only stream requeues it."""
+    fmt = _name(frame.get_pixel_format())
+    shape = (frame.get_height(), frame.get_width())
+    if fmt != "Mono12Packed" or shape != expected_shape:
+        raise CameraError(f"Expected Mono12Packed geometry {expected_shape}, received {fmt}/{shape}")
+    height, width = shape
+    size = height * width * 3 // 2
+    # CaptureOnlyStream pins the VmbPy ABI. Its native frame accessor identifies
+    # imageData even when it starts after the base allocation address.
+    start = cast(native.buffer, c_void_p).value
+    image = cast(native.imageData, c_void_p).value
+    if not start or not image or not start <= image <= start + native.bufferSize - size:
+        raise CameraError("Native Mono12Packed image span does not match its buffer")
+    return string_at(image, size)
+
+
 class MantaPair:
     """Context-managed pair. Call arm() before issuing the single DG trigger.
 
@@ -301,7 +319,7 @@ class MantaPair:
     A supervisor stops both streams outside of the SDK callbacks on failure.
     """
     def __init__(self, camera_configs: list[dict], fps: float, frame_count: int,
-                 queue_size: int = 128):
+                 queue_size: int = 128, *, native_packed_shape=None):
         if len(camera_configs) != 2:
             raise ValueError("Exactly two camera configurations are required")
         if {c.get("role") for c in camera_configs} != {"nomarski", "mach_zehnder"}:
@@ -315,7 +333,12 @@ class MantaPair:
             raise ValueError("Frame count must be an integer from 1 to 65535")
         if queue_size < 1:
             raise ValueError("queue_size must be positive")
+        if native_packed_shape is not None:
+            height, width = native_packed_shape
+            if type(height) is not int or type(width) is not int or height < 1 or width < 2 or width % 2:
+                raise ValueError("Native Mono12Packed requires an even width and positive height")
         self.configs = deepcopy(camera_configs)
+        self.native_packed_shape = native_packed_shape
         self.fps, self.frame_count = float(fps), int(frame_count)
         self._queue = queue.Queue(maxsize=queue_size)
         self._stack = None
@@ -490,12 +513,19 @@ class MantaPair:
 
         info["configuration_stage"] = "network_bandwidth"
         width, height = int(_read(cam, "Width")), int(_read(cam, "Height"))
+        if self.native_packed_shape is not None and (
+            actual_format != "Mono12Packed" or (height, width) != self.native_packed_shape
+        ):
+            raise CameraError(f"Native recording requires Mono12Packed geometry {self.native_packed_shape}; "
+                              f"configured {actual_format}/{(height, width)}")
         bytes_per_pixel = {"Mono8": 1.0, "Mono12Packed": 1.5, "Mono12": 2.0}[actual_format]
         image_bytes = math.ceil(width * height * bytes_per_pixel)
         reported_payload = _read(cam, "PayloadSize")
         payload = image_bytes if reported_payload is None else int(reported_payload)
         if payload < image_bytes:
             raise CameraError(f"Invalid PayloadSize {payload}; image requires {image_bytes} bytes")
+        if self.native_packed_shape is not None and payload != image_bytes:
+            raise CameraError(f"Native Mono12Packed requires an image-only payload of {image_bytes} bytes, got {payload}")
         required_rate = payload * self.fps
         # Preserve useful readbacks even when frame-rate preparation fails.
         info.update({"role": cfg["role"], "pixel_format": actual_format,
@@ -612,7 +642,8 @@ class MantaPair:
                      "frame_count": self.frame_count, "firmware": _read(cam, "DeviceFirmwareVersion"),
                      "timestamp_tick_hz": _read(cam, "GevTimestampTickFrequency"),
                      "timestamp_definition": "camera-local ticks; camera clocks are not synchronized",
-                     "stored_intensity": "uint8 0..255" if actual_format == "Mono8" else "uint16 LSB 0..4095"})
+                     "stored_intensity": ("native Mono12Packed" if self.native_packed_shape is not None
+                                          else "uint8 0..255" if actual_format == "Mono8" else "uint16 LSB 0..4095")})
         return info
 
     def _handler(self, role):
@@ -623,11 +654,18 @@ class MantaPair:
                 status = frame.get_status()
                 if status != self._sdk.FrameStatus.Complete:
                     raise CameraError(f"{role}: frame {frame.get_id()} status {_name(status)}")
-                pixels, fmt, bit_depth = copy_mono_frame(frame, self._sdk)
                 configured = self._info["cameras"][role]
-                if fmt != configured["pixel_format"] or pixels.shape != (configured["height"], configured["width"]):
-                    raise CameraError(f"{role}: received format/shape {fmt}/{pixels.shape} differs from configured "
-                                      f"{configured['pixel_format']}/{(configured['height'], configured['width'])}")
+                expected_shape = (configured["height"], configured["width"])
+                dimensions = {}
+                if self.native_packed_shape is not None:
+                    pixels = copy_mono12_packed_frame(frame, stream.binding.frame_handle(frame), expected_shape)
+                    fmt, bit_depth = "Mono12Packed", 12
+                    dimensions = {"width": expected_shape[1], "height": expected_shape[0]}
+                else:
+                    pixels, fmt, bit_depth = copy_mono_frame(frame, self._sdk)
+                    if fmt != configured["pixel_format"] or pixels.shape != expected_shape:
+                        raise CameraError(f"{role}: received format/shape {fmt}/{pixels.shape} differs from configured "
+                                          f"{configured['pixel_format']}/{expected_shape}")
                 frame_id, timestamp = frame.get_id(), frame.get_timestamp()
                 if (isinstance(frame_id, bool) or not isinstance(frame_id, (int, np.integer))
                         or frame_id < 1):
@@ -650,7 +688,8 @@ class MantaPair:
                                         "frame_id": frame_id, "timestamp": timestamp,
                                         "status": "Complete", "pixel_format": fmt,
                                         "bit_depth": bit_depth, "received_monotonic": time.monotonic(),
-                                        "timestamp_tick_hz": self._info["cameras"][role]["timestamp_tick_hz"]})
+                                        "timestamp_tick_hz": self._info["cameras"][role]["timestamp_tick_hz"],
+                                        **dimensions})
             except queue.Full:
                 self._error("Capture queue is full; no frames are silently dropped. "
                             "Reduce FPS or use faster storage.")

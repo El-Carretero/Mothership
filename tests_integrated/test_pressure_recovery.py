@@ -1,6 +1,8 @@
 """Offline checks of the retry budget, valve evidence, and pressure scheduling."""
 
 import json
+from ctypes import addressof, create_string_buffer, memmove
+from hashlib import sha256
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -8,12 +10,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, call, patch, sentinel
 
-import numpy as np
-
+from dualcam.cameras import CameraError, copy_mono12_packed_frame
 from dualcam.config import default_config
 from integrated import sequence
 from temporal_v162 import run_continuous
 from temporal_v162.dg_separated import SeparatedDG
+from temporal_v162.packed_storage import FRAME_LEDGER, PACKED_FILE
 from tests_dualcam.test_dg645 import FakeSocket
 from tests_integrated.test_temporal_sequence import BurstInstrument
 
@@ -147,6 +149,15 @@ class PressureRecoveryTests(unittest.TestCase):
 
 
 class TemporalCapturePressureTests(unittest.TestCase):
+    @staticmethod
+    def packed_fixture(role, index):
+        triplet = bytes((0x41 if role == "nomarski" else 0x55, 0xB3, 0x72 + index))
+        return {
+            "role": role, "index": index, "image": triplet * 32, "width": 8, "height": 8,
+            "pixel_format": "Mono12Packed", "bit_depth": 12,
+            "frame_id": index + 1, "timestamp": 10 + index, "timestamp_tick_hz": 1_000_000,
+        }
+
     def test_pressure_guard_reuses_completed_camera_evidence_and_disarms(self):
         instrument = BurstInstrument()
         config = default_config()
@@ -155,7 +166,7 @@ class TemporalCapturePressureTests(unittest.TestCase):
             camera["id"] = run_continuous.IDS[camera["role"]]
         frames = Queue()
         for role in run_continuous.IDS:
-            frames.put({"role": role, "index": 0, "image": np.zeros((8, 8), dtype=np.uint16)})
+            frames.put(self.packed_fixture(role, 0))
         pair = MagicMock(info={})
         pair.get.side_effect = frames.get
         pair.health.return_value = {"received": dict.fromkeys(run_continuous.IDS, 1), "errors": []}
@@ -188,6 +199,71 @@ class TemporalCapturePressureTests(unittest.TestCase):
         self.assertFalse(report["finite_burst_may_continue_after_failure"])
         self.assertEqual(instrument.shots, 1)
         self.assertEqual(instrument.modes["BURM"], 0)
+
+    def test_complete_capture_keeps_native_bytes_in_one_packed_file(self):
+        class CompletedBurst(BurstInstrument):
+            def command(self, command):
+                result = super().command(command)
+                if command == "*TRG" and self.modes["BURM"]:
+                    self.insr |= 8
+                return result
+
+        instrument = CompletedBurst()
+        config = default_config()
+        config["dg"]["wiring_profile"] = "dual_valve"
+        for camera in config["cameras"]:
+            camera["id"] = run_continuous.IDS[camera["role"]]
+        records = [self.packed_fixture(role, index) for index in range(2) for role in run_continuous.IDS]
+        frames = Queue()
+        for frame in records:
+            frames.put(frame)
+        pair = MagicMock(info={})
+        pair.get.side_effect = frames.get
+        pair.health.return_value = {"received": dict.fromkeys(run_continuous.IDS, 2), "errors": []}
+        pair.drain_pending.return_value = []
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch("dualcam.dg645.socket.create_connection", return_value=FakeSocket(instrument)),
+            patch("dualcam.cameras.MantaPair", return_value=pair) as factory,
+        ):
+            folder = Path(tmp) / "complete"
+            report = run_continuous.execute(
+                folder, config, SeparatedDG("offline-fixture", timeout=0.5, trial_count=1),
+                frame_count=2, reference_frames=1, reference_seconds=0.05,
+                prepare_margin=0.0, trial_count=1,
+            )
+            self.assertEqual(report["status"], "complete")
+            self.assertTrue(report["raw_storage"]["finalized"])
+            self.assertEqual({p.name for p in (folder / "continuous").iterdir()},
+                             {"frames.packed", "frames.jsonl"})
+            payload = (folder / PACKED_FILE).read_bytes()
+            self.assertEqual(payload, b"".join(frame["image"] for frame in records))
+            self.assertEqual(report["raw_storage"]["size_bytes"], len(payload))
+            rows = [json.loads(line) for line in (folder / FRAME_LEDGER).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(rows), len(records))
+            for index, (row, frame) in enumerate(zip(rows, records)):
+                self.assertEqual((row["offset_bytes"], row["length_bytes"]), (96 * index, 96))
+                self.assertEqual(row["sha256_packed"], sha256(frame["image"]).hexdigest())
+                self.assertEqual(row["timestamp"], frame["timestamp"])
+        self.assertEqual(factory.call_args.kwargs["native_packed_shape"], (580, 780))
+        self.assertEqual(instrument.shots, 2)
+
+    def test_native_camera_copy_uses_image_pointer_and_owns_bytes(self):
+        data = b"\x41\xb3\x72" * 32
+        buffer = create_string_buffer(b"prefix" + data)
+        native = SimpleNamespace(buffer=addressof(buffer), imageData=addressof(buffer) + 6,
+                                 bufferSize=len(buffer))
+        frame = Mock()
+        frame.get_pixel_format.return_value = "Mono12Packed"
+        frame.get_width.return_value = frame.get_height.return_value = 8
+        result = copy_mono12_packed_frame(frame, native, (8, 8))
+        memmove(native.imageData, bytes(len(data)), len(data))
+        self.assertEqual(result, data)
+        frame.convert_pixel_format.assert_not_called()
+        native.imageData = addressof(buffer) + len(buffer)
+        with self.assertRaisesRegex(CameraError, "span does not match"):
+            copy_mono12_packed_frame(frame, native, (8, 8))
 
 
 class PressureConditionTests(unittest.TestCase):
@@ -277,7 +353,7 @@ class PressureSchedulingTests(unittest.TestCase):
                 patch.object(sequence.core, "load_configs", return_value=configs),
                 patch.object(sequence.core, "InstanceLock", return_value=lock),
                 patch.object(sequence, "SeparatedDG"),
-                patch.object(sequence, "check_capacity"),
+                patch.object(sequence, "check_capture_capacity"),
                 patch.object(sequence, "run_condition", side_effect=outcomes) as run_condition,
                 patch.object(sequence, "emit_json") as emit,
             ):

@@ -3,7 +3,8 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import hashlib,json,os,shutil
 import numpy as np
-from .retain_decay import choose_frames,read_source,png_bytes,read_png,checksum,atomic_json
+from .retain_decay import choose_frames,png_bytes,read_png,checksum,atomic_json
+from .raw_frames import read_frame
 from .local_phase import LocalFourier
 from .roi_match import phase_difference
 ROLES=('mach_zehnder','nomarski')
@@ -37,13 +38,15 @@ def archive_dual(root,rows,report,summaries,out=None,delete_local=False):
     for role in ROLES:(out/'raw'/role).mkdir(parents=True,exist_ok=True)
     def write_one(job):
         role,k=job;row=rows[role][k];dst=out/'raw'/role/f'{k:06d}.png'
+        source = read_frame(root,row)
+        pixel_hash = checksum(source)
         if not dst.exists():
             if shutil.disk_usage(out).free<5_000_000_000:raise RuntimeError('Archive needs 5 GB reserve')
-            encoded=png_bytes(read_source(root,row));tmp=dst.with_suffix('.png.partial');tmp.write_bytes(encoded)
-            if checksum(read_png(tmp))!=row['sha256_pixels']:raise ValueError('PNG write mismatch')
+            encoded=png_bytes(source);tmp=dst.with_suffix('.png.partial');tmp.write_bytes(encoded)
+            if checksum(read_png(tmp))!=pixel_hash:raise ValueError('PNG write mismatch')
             os.replace(tmp,dst)
-        if checksum(read_png(dst))!=row['sha256_pixels']:raise ValueError('PNG pixel mismatch')
-        return role,dst.stat().st_size,dict(row,archived_file=dst.relative_to(out).as_posix())
+        if checksum(read_png(dst))!=pixel_hash:raise ValueError('PNG pixel mismatch')
+        return role,dst.stat().st_size,dict(row,sha256_pixels=pixel_hash,archived_file=dst.relative_to(out).as_posix())
     jobs=[(r,int(k)) for r in ROLES for k in keep[r]]
     with ThreadPoolExecutor(max_workers=3) as pool:
         for start in range(0,len(jobs),24):
@@ -94,7 +97,7 @@ def archive_dual(root,rows,report,summaries,out=None,delete_local=False):
         selected_phase_frames_per_camera=len(selected),raw_png_count=len(jobs),raw_png_counts={r:len(keep[r]) for r in ROLES},
         raw_png_bytes_by_camera=sizes,total_directory_bytes=total,phase_saved_both_cameras=True,
         density_maps_saved=False,density_limitation='Nomarski optical calibration unavailable; MZ conversion coefficients supplied with assumed path length',
-        source_tiffs_untouched_before_cleanup=True,automatic_source_deletion=bool(delete_local),archived_phase_replay=audits,
+        source_raw_untouched_before_cleanup=True,automatic_source_deletion=bool(delete_local),archived_phase_replay=audits,
         unresolved_recovery_trials={r:[x['trial'] for x in rec if not x['recovery_confirmed_by_screen']] for r,rec in records.items()},
         storage=dict(old_100ms_raw_and_two_phase_bytes=old_bytes,old_raw_counts=old_counts,
             decay_archive_bytes=total,additional_bytes_vs_100ms=total-old_bytes,

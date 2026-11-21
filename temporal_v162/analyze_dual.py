@@ -13,6 +13,7 @@ import shutil
 import numpy as np
 from .analyze_continuous_roi import load_rows,read_verified,stats,save_json
 from .local_phase import LocalFourier
+from .raw_frames import is_packed_row
 from .refresh_match import RefreshMatcher
 from .roi_match import phase_difference,region_rms
 
@@ -170,6 +171,8 @@ def main(root,settings_path=None,archive_root=DEFAULT_ARCHIVE_ROOT,delete_local=
     report=json.loads((root/'run_report.json').read_text(encoding='utf-8'))
     if report['status']!='complete' or report.get('errors'):raise ValueError('Capture did not complete')
     rows,timing=load_rows(root,report);ledger_hash=hashlib.sha256((root/'continuous/frames.jsonl').read_bytes()).hexdigest()
+    if delete_local and any(is_packed_row(role_rows[0]) for role_rows in rows.values()):
+        raise ValueError('Keep the packed original and omit --delete-local-after-archive')
     target=archive_path(root,archive_root)
     lock=root/'DUAL_ANALYSIS_LOCK';fd=os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY);os.close(fd)
     started=time.monotonic()
@@ -210,7 +213,9 @@ def main(root,settings_path=None,archive_root=DEFAULT_ARCHIVE_ROOT,delete_local=
     finally:lock.unlink()
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('root',type=Path);p.add_argument('--settings',type=Path)
+    p=argparse.ArgumentParser(description='Analyze a completed capture and verify an offline analysis archive.')
+    p.add_argument('root',type=Path,help='Completed delay directory containing run_report.json')
+    p.add_argument('--settings',type=Path)
     p.add_argument('--archive-root',type=Path,default=Path(DEFAULT_ARCHIVE_ROOT))
-    p.add_argument('--delete-local-after-archive',action='store_true')
+    p.add_argument('--delete-local-after-archive',action='store_true',help='Legacy TIFF capture cleanup only')
     a=p.parse_args();main(a.root,a.settings,a.archive_root,a.delete_local_after_archive)

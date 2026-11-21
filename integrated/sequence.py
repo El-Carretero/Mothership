@@ -13,12 +13,11 @@ import app_core as core
 from dualcam.config import merge_defaults, settings_path
 from dualcam.dg645 import validate_timing
 from temporal_v162 import run_continuous
-from temporal_v162.archive_storage import (
-    DEFAULT_ARCHIVE_ROOT, LOCAL_RESERVE, WORKING_RESERVE,
-    capacity_requirements, check_capacity, raw_reserve,
-)
+from temporal_v162.archive_storage import DEFAULT_ARCHIVE_ROOT, LOCAL_RESERVE
 from temporal_v162.dg_separated import SeparatedDG
-from temporal_v162.run_scan import execute_scan, make_plan
+from temporal_v162.run_scan import (
+    capture_capacity, check_capture_capacity, execute_scan, make_plan, packed_bytes_per_cycle,
+)
 
 from .pressure_band import OPERATING_ERROR_MBAR, RecordedPressureBand, in_operating_band
 from .pressure_recovery import CalibrationUnavailable, recalibrate
@@ -286,7 +285,7 @@ def run_condition(output, archive, stop_file, recipe, target, plan, config, conf
 
     def capture_delay(folder, trials, offset):
         nonlocal ready_for_first_delay
-        needed = raw_reserve(plan["expected_frames_per_camera"]) + WORKING_RESERVE + LOCAL_RESERVE
+        needed = packed_bytes_per_cycle(plan) + LOCAL_RESERVE
         if shutil.disk_usage(folder.parent).free < needed:
             raise RuntimeError(f"Capture needs {needed / 1e9:.1f} GB free before the next delay")
         pressure.check(active=True)
@@ -366,7 +365,8 @@ def main(argv=None):
         default=local_pressure_data if local_pressure_data.is_dir() else core.user_data_dir() / "laboratory",
     )
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--archive-root", type=Path, default=Path(DEFAULT_ARCHIVE_ROOT))
+    parser.add_argument("--archive-root", type=Path, default=Path(DEFAULT_ARCHIVE_ROOT),
+                        help="Record a destination for a later, explicitly requested analysis")
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
 
@@ -376,7 +376,7 @@ def main(argv=None):
     emit_json(dict(
         type="plan", execute=args.execute, pressure_targets_mbar=targets, scan=plan,
         valve_outputs=["AB", "CD"],
-        capacity=capacity_requirements(total_plan),
+        capacity=capture_capacity(total_plan),
         nominal_capture_s=60 + plan["trials_per_cycle"] * plan["period_s"] + 1,
         pressure_recalibrations_per_condition=1,
     ))
@@ -403,7 +403,7 @@ def main(argv=None):
 
     lock = core.InstanceLock(core.user_data_dir() / "laboratory.lock")
     try:
-        check_capacity(output, archive_root, total_plan)
+        check_capture_capacity(output.parent, total_plan)
         output.mkdir()
         core.atomic_json(output / "recipe.json", recipe)
         stop_file = output / "STOP_REQUESTED"
@@ -422,7 +422,7 @@ def main(argv=None):
     status = "complete" if completed == len(targets) else (
         "complete_with_skips" if completed else "no_pressure_conditions_completed"
     )
-    emit_json(dict(type="result", status=status, output=str(output), archive_root=str(archive_root),
+    emit_json(dict(type="result", status=status, output=str(output), analysis="deferred",
                    completed_pressure_conditions=completed, skipped_pressure_conditions=len(targets)-completed))
     return 0 if completed else 2
 

@@ -1,15 +1,16 @@
 """Checkpointed 0..16 ms delay scan: 33 cycles, 0.5 ms steps, 50 pulses each.
 
-Only --execute accesses hardware. An attempted capture is NEVER retriggered
-on resume. Nominal-clock accuracy is recorded, not used as an execution gate.
+The caller owns hardware access. Captures remain on the acquisition volume for
+explicit offline analysis. An attempted capture is never retriggered on resume.
 """
 from pathlib import Path
-import json,os
+import json,os,shutil
 from decimal import Decimal
 from . import run_continuous as capture
 from dualcam.storage import atomic_json
 from .shared import stamp
-from .archive_storage import DEFAULT_ARCHIVE_ROOT
+from .archive_storage import DEFAULT_ARCHIVE_ROOT, LOCAL_RESERVE
+from .packed_storage import PACKED_FRAME_BYTES
 
 def make_plan(cycles=33,trials=50,start_ms=0.,step_ms=.5):
     if type(cycles) is not int or not 1<=cycles<=33:raise ValueError('cycles must be 1..33')
@@ -28,8 +29,24 @@ def make_plan(cycles=33,trials=50,start_ms=0.,step_ms=.5):
         expected_total_valve_pulses=cycles*trials,
         delay_definition='positive probe delay advances the DG valve burst relative to the camera timeline',
         time_axis='nominal index/60; original camera timestamps and host trigger times preserved',
-        automatic_capture_retry=False,automatic_source_deletion='after_verified_archive',
-        acquisition_analysis_order='capture_analyze_archive_verify_cleanup_each_cycle')
+        automatic_capture_retry=False,automatic_source_deletion=False,
+        raw_storage='Mono12Packed',acquisition_analysis_order='capture_only_analysis_on_request')
+
+
+def packed_bytes_per_cycle(plan):
+    # One payload and one metadata row per frame from each full-sensor camera.
+    return len(capture.IDS) * plan['expected_frames_per_camera'] * (PACKED_FRAME_BYTES + 2048)
+
+
+def capture_capacity(plan):
+    return {'local_bytes': plan['cycles'] * packed_bytes_per_cycle(plan) + LOCAL_RESERVE}
+
+
+def check_capture_capacity(parent, plan):
+    free = shutil.disk_usage(parent).free
+    need = capture_capacity(plan)['local_bytes']
+    if free < need:
+        raise RuntimeError(f'Retaining every packed capture needs {need/1e9:.1f} GB; {free/1e9:.1f} GB available')
 
 def classify_existing(run):
     report_path=run/'run_report.json'
@@ -39,9 +56,8 @@ def classify_existing(run):
         if r.get('status')=='complete' and not r.get('errors'):return 'captured'
     raise RuntimeError(f'Existing attempted/uncertain capture is not retriggered: {run}')
 
-def execute_scan(root, plan, *, capture_fn, resume=False, analysis_fn=None,
+def execute_scan(root, plan, *, capture_fn, resume=False,
                  archive_root=DEFAULT_ARCHIVE_ROOT):
-    if analysis_fn is None:analysis_fn=lambda run:perform_analysis(run,archive_root)
     root=Path(root)
     if root.exists() and not resume:raise FileExistsError('Use --resume only for the same scan; captures are never retried')
     root.mkdir(parents=True,exist_ok=True)
@@ -51,13 +67,17 @@ def execute_scan(root, plan, *, capture_fn, resume=False, analysis_fn=None,
         state_path=root/'scan_state.json'
         if state_path.exists():
             state=json.loads(state_path.read_text(encoding='utf-8'))
-            if state['plan']!=plan:raise ValueError('Resume plan differs from original')
+            # An earlier checkpoint may record the former storage/analysis policy.
+            policy_keys = {'automatic_source_deletion', 'raw_storage', 'acquisition_analysis_order'}
+            prior_timing = {k:v for k,v in state['plan'].items() if k not in policy_keys}
+            current_timing = {k:v for k,v in plan.items() if k not in policy_keys}
+            if prior_timing != current_timing:raise ValueError('Resume plan differs from original')
             if state.get('archive_root')!=str(Path(archive_root).resolve()):raise ValueError('Resume archive destination differs')
         else:
             if resume:raise ValueError('Cannot resume without scan_state.json')
             state=dict(plan=plan,status='planned',started=stamp(),cycles=[],archive_root=str(Path(archive_root).resolve()))
             atomic_json(state_path,state)
-        # Complete and verify cleanup for this cycle before any subsequent capture.
+        # Record the completed, durable capture before moving to the next delay.
         for i,offset in enumerate(plan['probe_delay_offsets_ms']):
             if (root/'STOP_REQUESTED').exists():raise InterruptedError('Scan stop requested before next cycle')
             run=root/f'cycle_{i+1:03d}_delay_{offset:07.3f}ms'
@@ -76,19 +96,9 @@ def execute_scan(root, plan, *, capture_fn, resume=False, analysis_fn=None,
                 entry=dict(cycle=i+1,probe_delay_ms=offset,path=str(run))
                 state['cycles'].append(entry)
             entry['capture_status']='complete'
+            entry.setdefault('analysis_status', 'deferred')
             state['cycles']=sorted(state['cycles'],key=lambda x:x['cycle']);atomic_json(state_path,state)
             print('SCAN_CAPTURE_COMPLETE',i+1,flush=True)
-            if (root/'STOP_REQUESTED').exists():raise InterruptedError('Scan stop requested before analysis')
-            state.update(status='analyzing',active_cycle=entry['cycle']);atomic_json(state_path,state)
-            print('SCAN_ANALYSIS_START',i+1,flush=True)
-            result=analysis_fn(run)
-            if result['status']!='complete':raise RuntimeError('Analysis did not complete')
-            if not result.get('archive_root') or result.get('cleanup',{}).get('status')!='complete':
-                raise RuntimeError('Verified archive and local cleanup must finish before the next capture')
-            entry['analysis_status']='complete';entry['archive_root']=result.get('archive_root')
-            entry['analysis_seconds_including_cleanup']=result.get('elapsed_seconds_including_cleanup')
-            entry['cleanup_status']=result['cleanup']['status'];atomic_json(state_path,state)
-            print('SCAN_CYCLE_COMPLETE',i+1,'archive_verified_and_local_cleaned',flush=True)
         state.update(status='complete',finished=stamp());atomic_json(state_path,state)
         return state
     except BaseException as exc:
@@ -96,8 +106,3 @@ def execute_scan(root, plan, *, capture_fn, resume=False, analysis_fn=None,
             state.update(status='stopped',error=repr(exc),updated=stamp());atomic_json(root/'scan_state.json',state)
         raise
     finally:lock.unlink()
-
-
-def perform_analysis(run,archive_root=DEFAULT_ARCHIVE_ROOT):
-    from .analyze_dual import main
-    return main(run,archive_root=archive_root,delete_local=True)

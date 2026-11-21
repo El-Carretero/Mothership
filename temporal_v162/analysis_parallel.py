@@ -26,7 +26,7 @@ def execution_settings():
                 frame_workers_per_camera=FRAME_WORKERS_PER_CAMERA,
                 total_frame_workers=CAMERA_PROCESSES * FRAME_WORKERS_PER_CAMERA,
                 native_threads_per_process=1, process_start_method='spawn',
-                acquisition_analysis_order='capture_analyze_archive_verify_cleanup_each_cycle')
+                acquisition_analysis_order='explicit_analysis_after_capture')
 
 def camera_pool():
     # Set again immediately before spawning if a caller changed the environment.
@@ -36,13 +36,13 @@ def camera_pool():
 
 def extract_frames(root, rows, extractor, indices=None):
     """Yield verified fields in source order; retain only one bounded batch."""
-    from .analyze_continuous_roi import read_verified
+    from .raw_frames import frame_bytes, read_frame
     import numpy as np
     ids = list(range(len(rows))) if indices is None else list(indices)
     def extract(i):
-        a = read_verified(root, rows[i])
+        a = read_frame(root, rows[i])
         return (i, extractor.field(a), int(np.count_nonzero(a >= 4095)),
-                (root / rows[i]['file']).stat().st_size)
+                frame_bytes(root, rows[i]))
     with ThreadPoolExecutor(max_workers=FRAME_WORKERS_PER_CAMERA) as pool:
         for start in range(0, len(ids), FRAME_BATCH_SIZE):
             yield from pool.map(extract, ids[start:start + FRAME_BATCH_SIZE])
