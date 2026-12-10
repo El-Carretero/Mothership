@@ -7,7 +7,6 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
 }
 . (Join-Path $PSScriptRoot 'monitor_task_handoff.ps1')
 $stage=Join-Path $root 'validation\pc01_control'
-$taskName='Mothership-ReadOnly-Monitor'
 $data=Join-Path $root 'monitor-data'
 $run=Join-Path $root ('full-tests\trial-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))
 $log=Join-Path $data 'full_system_trial_launcher.log'
@@ -40,6 +39,11 @@ try {
   }
   $before | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $data 'before_full_system_trial.json') -Encoding UTF8
   $run | Set-Content -LiteralPath (Join-Path $data 'active_full_system_trial.txt') -Encoding ASCII
+  # start_monitor records its Python supervisor, which waits for both the IOC and web process.
+  $monitorPid = [int](Get-Content -LiteralPath (Join-Path $data 'launcher.pid') -Raw)
+  if ($monitorPid -le 0 -or !(Get-Process -Id $monitorPid -ErrorAction SilentlyContinue)) {
+    throw 'Unable to identify the running monitor supervisor; trial not started.'
+  }
   Set-TrialMonitorTask Disable
   $disabled=$true
   New-Item -ItemType File -Path (Join-Path $data 'SHUTDOWN') -Force | Out-Null
@@ -47,7 +51,7 @@ try {
   do {
     Start-Sleep -Seconds 1
     $listeners=@(Get-NetTCPConnection -State Listen -LocalPort 8765,6064 -ErrorAction SilentlyContinue)
-    $running=(Get-ScheduledTask -TaskName $taskName).State -eq 'Running'
+    $running=$null -ne (Get-Process -Id $monitorPid -ErrorAction SilentlyContinue)
   } while(($listeners.Count -gt 0 -or $running) -and (Get-Date) -lt $deadline)
   if($listeners.Count -gt 0 -or $running){throw 'Monitor did not stop gracefully; trial not started'}
   $arguments=@('-u',('"'+(Join-Path $stage 'full_system_trial.py')+'"'),'--config',('"'+(Join-Path $stage 'original_settings.json')+'"'),'--output',('"'+$run+'"'),'--execute-hardware')
