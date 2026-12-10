@@ -1,0 +1,32 @@
+{
+  "local_ip": "REPLACE_WITH_EQUIPMENT_NIC_IP",
+  "dg645": {
+    "host": "REPLACE_WITH_DG645_IP"
+  },
+  "cameras": [
+    "REPLACE_WITH_MANTA1_ID",
+    "REPLACE_WITH_MANTA2_ID"
+  ],
+  "efento": {
+    "url": "http://127.0.0.1:5080/api/status",
+    "sensors": []
+  },
+  "channels": [
+    {
+      "index": 1,
+      "cpt_serial": "REPLACE_WITH_CPT1_SERIAL",
+      "nex_serial": "REPLACE_WITH_MFC1_SERIAL",
+      "mfc_channel": 1,
+      "cpt_initialize": false,
+      "cpt_zero_status_is_measurement": false
+    },
+    {
+      "index": 2,
+      "cpt_serial": "REPLACE_WITH_CPT2_SERIAL",
+      "nex_serial": "REPLACE_WITH_MFC2_SERIAL",
+      "mfc_channel": 1,
+      "cpt_initialize": false,
+      "cpt_zero_status_is_measurement": false
+    }
+  ]
+}
