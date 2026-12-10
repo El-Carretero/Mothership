@@ -11,7 +11,8 @@ for folder in ('epics_server','dualcam','integrated','temporal_v162'):
 for name in ('app_core.py','shared_io.py','version.py','requirements-server.txt'):
     files.add(root/name)
 files.update(path for path in (root/'control_ui/dist').rglob('*') if path.is_file())
-files.update(path for path in (root/'deploy_pc01').iterdir() if path.suffix in ('.ps1','.json'))
+files.update(path for path in (root/'deploy_pc01').iterdir() if path.suffix=='.ps1' or path.name.endswith('.example.json'))
+files.add(root/'deploy_pc01/prepare_control.py')
 output=root/'deploy_pc01/deployment.zip'
 manifest={}
 with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as archive:

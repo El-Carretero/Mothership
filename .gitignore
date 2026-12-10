@@ -46,6 +46,10 @@ Thumbs.db
 node_modules/
 simulation-data/
 monitor-data/
+control-data/
+control-private/
+*.key
+*-key.pem
 test-results/
 playwright-report/
 full-tests/

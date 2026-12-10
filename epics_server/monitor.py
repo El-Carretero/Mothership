@@ -66,12 +66,16 @@ def discover_cameras(local_ip, audit):
 
 
 class MonitorRuntime:
-    def __init__(self, root, config_path, *, start_workers=True):
+    def __init__(self, root, config_path, *, start_workers=True, acquire_device_lock=True):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.config = json.loads(Path(config_path).read_text(encoding='utf-8-sig'))
         self.efento = EfentoBridge(self.config['efento']) if self.config.get('efento') else None
         self.instance = InstanceLock(self.root/'monitor.lock')
+        try:self.device_lock = InstanceLock(Path(config_path).resolve().parent/'devices.lock') if acquire_device_lock else None
+        except Exception:
+            self.instance.close()
+            raise
         self.lock = threading.RLock()
         self.closed = threading.Event()
         self.workers = []
@@ -272,6 +276,9 @@ class MonitorRuntime:
     def close(self):
         self.closed.set()
         for worker in self.workers: worker.join(15)
+        if any(worker.is_alive() for worker in self.workers):
+            raise RuntimeError('Monitor workers still own devices; ownership lock retained')
         self.handler.close()
         self.logger.removeHandler(self.handler)
         self.instance.close()
+        if self.device_lock:self.device_lock.close()

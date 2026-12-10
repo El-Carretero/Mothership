@@ -7,3 +7,4 @@ pillow==13.0.0
 tifffile==2026.11.26
 pyserial==3.5
 matplotlib==3.11.2
+cryptography==51.0.1

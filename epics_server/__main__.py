@@ -17,6 +17,11 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--simulate', action='store_true')
     mode.add_argument('--monitor-config', type=Path)
+    mode.add_argument('--control-config', type=Path)
+    parser.add_argument('--operator-key-file',type=Path)
+    parser.add_argument('--tls-cert',type=Path)
+    parser.add_argument('--tls-key',type=Path)
+    parser.add_argument('--viewer-port',type=int)
     parser.add_argument('--component', choices=['all','ioc','web'], default='all')
     parser.add_argument('--data-dir', type=Path, default=Path('simulation-data'))
     parser.add_argument('--port', type=int, default=8765)
@@ -25,6 +30,10 @@ def main():
     parser.add_argument('--allow-host', action='append', default=[])
     parser.add_argument('--allow-client-subnet', action='append', default=[])
     args = parser.parse_args()
+    if args.control_config and not (args.operator_key_file and args.tls_cert and args.tls_key):
+        parser.error('Hardware control requires an operator key and HTTPS certificate/key files')
+    if args.viewer_port and (not args.control_config or args.viewer_port in (args.port,args.ca_port,args.ca_port+1) or not 1024<=args.viewer_port<=65535):
+        parser.error('Viewer port must be separate and hardware control only')
     prefix = 'MS:SIM:' if args.simulate else 'MS:P01:'
     try:
         web_address=ipaddress.ip_address(args.web_host)
@@ -45,6 +54,11 @@ def main():
             from .ioc import MothershipIOC as IOC
             from .runtime import Runtime
             runtime = Runtime(args.data_dir, simulate=True)
+        elif args.control_config:
+            from .hardware_ioc import HardwareIOC as IOC
+            from .hardware import HardwareRuntime, HardwareProfile
+            from .hardware_models import read_operator_key
+            runtime=HardwareRuntime(args.data_dir,HardwareProfile(args.control_config),read_operator_key(args.operator_key_file))
         else:
             from .monitor_ioc import MonitorIOC as IOC
             from .monitor import MonitorRuntime
@@ -68,14 +82,21 @@ def main():
         from .gateway import create_app
         frontend = Path(__file__).resolve().parents[1]/'control_ui/dist'
         async def serve_web():
-            server = uvicorn.Server(uvicorn.Config(create_app(args.data_dir,prefix=prefix,frontend=frontend,read_only=not args.simulate,
-                allowed_hosts=['127.0.0.1','localhost',*args.allow_host],allowed_clients=args.allow_client_subnet),
-                host=args.web_host,port=args.port,log_level='warning',proxy_headers=False))
-            task = asyncio.create_task(server.serve())
-            while not (args.data_dir/'SHUTDOWN').exists() and not task.done():
+            from .hardware_models import read_operator_key
+            key=read_operator_key(args.operator_key_file) if args.control_config else None
+            common=dict(prefix=prefix,frontend=frontend,allowed_hosts=['127.0.0.1','localhost',*args.allow_host],allowed_clients=args.allow_client_subnet)
+            server = uvicorn.Server(uvicorn.Config(create_app(args.data_dir,read_only=bool(args.monitor_config),operator_key=key,**common),
+                host=args.web_host,port=args.port,log_level='warning',proxy_headers=False,
+                ssl_certfile=str(args.tls_cert) if args.control_config else None,ssl_keyfile=str(args.tls_key) if args.control_config else None))
+            servers=[server]
+            if args.viewer_port:
+                servers.append(uvicorn.Server(uvicorn.Config(create_app(args.data_dir,read_only=True,**common),
+                    host=args.web_host,port=args.viewer_port,log_level='warning',proxy_headers=False)))
+            tasks=[asyncio.create_task(s.serve()) for s in servers]
+            while not (args.data_dir/'SHUTDOWN').exists() and not any(t.done() for t in tasks):
                 await asyncio.sleep(.2)
-            server.should_exit = True
-            await task
+            for s in servers:s.should_exit=True
+            await asyncio.gather(*tasks)
         try: asyncio.run(serve_web())
         except KeyboardInterrupt: pass
     else:
@@ -85,13 +106,17 @@ def main():
         children=[]
         try:
             for component in ('ioc','web'):
-                mode_args = ['--simulate'] if args.simulate else ['--monitor-config',str(args.monitor_config.resolve())]
+                mode_args = ['--simulate'] if args.simulate else ['--control-config' if args.control_config else '--monitor-config',str((args.control_config or args.monitor_config).resolve())]
+                if args.control_config:
+                    for flag,value in (('--operator-key-file',args.operator_key_file),('--tls-cert',args.tls_cert),('--tls-key',args.tls_key)):
+                        mode_args.extend([flag,str(value.resolve())])
+                    if args.viewer_port:mode_args.extend(['--viewer-port',str(args.viewer_port)])
                 web_args=['--web-host',args.web_host]
                 for host in args.allow_host: web_args.extend(['--allow-host',host])
                 for subnet in args.allow_client_subnet: web_args.extend(['--allow-client-subnet',subnet])
                 children.append(subprocess.Popen([sys.executable,'-m','epics_server',*mode_args,'--component',component,
                     '--data-dir',str(args.data_dir.resolve()),'--port',str(args.port),'--ca-port',str(args.ca_port),*web_args]))
-            label = 'SIMULATION ONLY' if args.simulate else 'REAL HARDWARE READ ONLY'
+            label = 'SIMULATION ONLY' if args.simulate else 'REAL HARDWARE DISARMED AT BOOT' if args.control_config else 'REAL HARDWARE READ ONLY'
             print(f'{label} - http://127.0.0.1:{args.port} | {prefix} | Ctrl+C to stop',flush=True)
             while not shutdown.exists():
                 for child in children:
@@ -101,7 +126,7 @@ def main():
         finally:
             shutdown.touch()
             for child in children:
-                try: child.wait(timeout=25)
+                try: child.wait(timeout=90 if args.control_config else 25)
                 except subprocess.TimeoutExpired: child.terminate()
                 child.wait(timeout=10)
 

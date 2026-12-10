@@ -65,6 +65,7 @@ class MothershipIOC(PVGroup):
     async def heartbeat(self, instance, async_lib):
         state = await asyncio.to_thread(self.runtime.snapshot)
         await self.state.write(encode(state))
+        await self.simulated.write(int(state.get('simulated',False)))
         await self.results.write(encode(self.runtime.journal.recent()))
         await instance.write((int(instance.value)+1) % 2_000_000_000)
         for index, group in ((1,self.ch1),(2,self.ch2)):
@@ -72,10 +73,10 @@ class MothershipIOC(PVGroup):
             for pv, key in ((group.pressure,'pressure'),(group.age,'pressure_age'),(group.flow,'flow_actual'),
                             (group.requested,'flow_requested'),(group.ack,'flow_acknowledged')):
                 await pv.write(ch.get(key) if ch.get(key) is not None else float('nan'))
-            await group.valid.write(int(ch.get('pressure') is not None and (ch.get('pressure_age') or 999) <= 1))
+            await group.valid.write(int(ch.get('pressure') is not None and ch.get('pressure_age') is not None and 0 <= ch['pressure_age'] <= 1))
             await group.state.write(ch.get('state','OFFLINE'))
             await group.stopped.write(int(ch.get('stop_confirmed',False)))
         run = state.get('run') or {}
-        await self.run_state.write(run.get('phase','IDLE'))
+        await self.run_state.write(run.get('phase',run.get('status','IDLE')))
         await self.run_id.write(run.get('id',''))
         await self.run_progress.write(run.get('completed_cycles',0)/max(1,run.get('total_cycles',1)))

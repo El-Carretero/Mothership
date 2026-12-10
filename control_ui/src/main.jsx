@@ -4,6 +4,7 @@ import {Activity, Aperture, ArrowRight, CheckCircle2, CircleStop, Database, Flas
 import './style.css';
 import {MonitorView} from './MonitorView';
 import {newId} from './id';
+import {HardwareConsole} from './HardwareConsole';
 
 const client = newId(); // A second tab is a distinct observer, including duplicated tabs.
 const defaultRecipe = {name:'압력·지연 스캔 01',pressure_targets_mbar:[[2,2]],pressure_control:true,settle_seconds:.3,recover_seconds:.3,pressure_timeout_s:45,reference_seconds:.25,cycles:1,trials:1,start_ms:0,step_ms:.5};
@@ -60,6 +61,7 @@ function App(){
   async function validate(){try{const candidate={...recipe,pressure_targets_mbar:JSON.parse(pressureText)};setRecipe(candidate);const value=await api('/recipes/validate',candidate);setValidated(value);setNotice({text:'레시피 검증 완료 · 실행 시 이 설정을 고정하여 저장합니다.'})}catch(e){setValidated(null);setNotice({error:true,text:e.message})}}
   function changeRecipe(key,value){setRecipe(r=>({...r,[key]:value}));setValidated(null)}
   const progress=run?run.completed_cycles/Math.max(1,run.total_cycles)*100:0;
+  if(state?.control_capable) return <HardwareConsole state={state} online={online} history={history}/>;
   if(state?.read_only) return <MonitorView state={state} online={online}/>;
   if(!state) return <div className="notice">Mothership EPICS 연결 확인 중…</div>;
   return <div className="shell"><aside><div className="brand"><Aperture size={30}/><div>MOTHERSHIP<small>EXPERIMENT CONTROL</small></div></div><div className="station"><span className="dot"/>LOCAL SIMULATOR<small>PC01 전환 검증 환경</small></div><nav>{pages.map(([id,label,Icon])=><button key={id} onClick={()=>setPage(id)} className={page===id?'selected':''}><Icon size={19}/>{label}{page===id&&<span className="nav-mark"/>}</button>)}</nav><div className="aside-bottom"><Radio size={17}/><div>EPICS Channel Access<small>MS:SIM: · loopback only</small></div></div><div className="build">Mothership / Control preview 0.1</div></aside>

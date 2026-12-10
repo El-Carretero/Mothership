@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import io
 import json
 import ipaddress
+import hmac
 from pathlib import Path
 import threading
 import time
@@ -17,6 +18,7 @@ from PIL import Image
 from .ioc import decode
 from .models import Command, Recipe, encode
 from .analysis_worker import read_frame
+from .hardware_models import HardwareCommand, sign_command
 
 
 class CAClient:
@@ -40,8 +42,9 @@ class CAClient:
         with self.lock:
             # CA CHAR waveforms are byte arrays. ASCII escaping preserves Korean
             # experiment names regardless of the client's default CA encoding.
-            self.pv('CMD:SUBMIT').write(encode(command.model_dump(mode='json')), wait=True, timeout=4)
-            return self.lookup_unlocked(command.id)
+            body=command if isinstance(command,dict) else command.model_dump(mode='json')
+            self.pv('CMD:SUBMIT').write(encode(body), wait=True, timeout=4)
+            return self.lookup_unlocked(body['id'])
 
     def lookup_unlocked(self, key):
         self.pv('CMD:LOOKUP').write(str(key), wait=True, timeout=3)
@@ -55,12 +58,14 @@ class CAClient:
     def close(self): self.context.disconnect()
 
 
-def create_app(data_dir, prefix='MS:SIM:', frontend=None, read_only=False, allowed_hosts=None, allowed_clients=None):
-    if allowed_clients and not read_only:
+def create_app(data_dir, prefix='MS:SIM:', frontend=None, read_only=False, allowed_hosts=None, allowed_clients=None,
+               operator_key=None, require_tls=True):
+    if allowed_clients and not read_only and not operator_key:
         raise ValueError('LAN access is supported only by the read-only hardware monitor')
     hosts={host.lower() for host in (allowed_hosts or ('127.0.0.1','localhost','testserver'))}
     networks=[ipaddress.ip_network(value) for value in (allowed_clients or [])]
     runs = Path(data_dir).resolve()/'runs'
+    hardware_runs=Path(data_dir).resolve()/'hardware-runs'
     ca = CAClient(prefix)
     @asynccontextmanager
     async def lifespan(app):
@@ -87,8 +92,14 @@ def create_app(data_dir, prefix='MS:SIM:', frontend=None, read_only=False, allow
                 return Response('Only device status is available',status_code=403)
         if request.method not in ('GET','HEAD','OPTIONS'):
             origin = request.headers.get('origin')
-            if origin and urlparse(origin).netloc != request.headers.get('host'):
+            if origin and (urlparse(origin).netloc != request.headers.get('host') or urlparse(origin).scheme!=request.url.scheme):
                 return Response('Same-origin requests only', status_code=403)
+        protected=(request.method not in ('GET','HEAD','OPTIONS') or request.url.path.startswith('/api/commands/'))
+        if operator_key and protected:
+            if require_tls and request.url.scheme!='https':return Response('HTTPS required for hardware control',status_code=403)
+            supplied=request.headers.get('authorization','')
+            if not hmac.compare_digest(supplied,'Bearer '+operator_key):
+                return Response('Operator authentication required',status_code=401)
         return await call_next(request)
 
     async def call(fn, *args):
@@ -99,18 +110,31 @@ def create_app(data_dir, prefix='MS:SIM:', frontend=None, read_only=False, allow
     async def state():
         value = await call(ca.read, 'SYS:SNAPSHOT')
         if not value or time.time()-value.get('time',0)>3: raise HTTPException(503,'IOC telemetry stale')
+        value['gateway_read_only']=read_only
         return value
 
     @app.get('/api/pvs')
     async def pvs():
-        return dict(prefix=prefix, transport='EPICS Channel Access', simulation_only=not read_only,
+        return dict(prefix=prefix, transport='EPICS Channel Access', simulation_only=prefix=='MS:SIM:',
                     read_only=read_only, command_pv=None if read_only else prefix+'CMD:SUBMIT',
                     stop_pv=None if read_only else prefix+'STOP:REQUEST')
 
     @app.post('/api/commands', status_code=202)
-    async def submit(command: Command):
+    async def submit(request: Request):
         if read_only: raise HTTPException(403, 'Read-only hardware monitor; commands disabled')
+        try:
+            raw=await request.json()
+            command=(HardwareCommand if operator_key else Command).model_validate(raw)
+        except ValueError as exc:raise HTTPException(422,str(exc)) from exc
+        if operator_key:
+            body=command.model_dump(mode='json');body['_proof']=sign_command(body,operator_key)
+            return await call(ca.submit, body)
         return await call(ca.submit, command)
+
+    @app.post('/api/auth')
+    async def authenticate():
+        if not operator_key:raise HTTPException(404)
+        return {'authenticated':True}
 
     @app.get('/api/commands/{key}')
     async def result(key: UUID):
@@ -119,7 +143,31 @@ def create_app(data_dir, prefix='MS:SIM:', frontend=None, read_only=False, allow
 
     @app.post('/api/recipes/validate')
     async def validate(recipe: Recipe):
+        if operator_key:raise HTTPException(403,'Simulation recipes cannot operate hardware')
         return dict(recipe=recipe.model_dump(), plan=recipe.plan(), revision=recipe.revision())
+
+    @app.get('/api/hardware-runs')
+    async def hardware_records():
+        rows=[]
+        for path in hardware_runs.glob('*/record.json'):
+            try:rows.append(json.loads(path.read_text(encoding='utf-8')))
+            except (ValueError,OSError):continue
+        return sorted(rows,key=lambda row:row['created'],reverse=True)[:100]
+
+    @app.get('/api/hardware-runs/{run_id}/preview/{role}')
+    async def hardware_preview(run_id:UUID,role:str):
+        if role not in ('nomarski','mach_zehnder'):raise HTTPException(404)
+        root=hardware_runs/str(run_id)
+        paths=sorted(root.glob(f'images/*/{role}/raw/*.tif*'))
+        if not paths:raise HTTPException(404,'No saved frames')
+        path=paths[-1].resolve()
+        if not path.is_relative_to(root.resolve()):raise HTTPException(403)
+        def render():
+            from dualcam.storage import read_image
+            pixels=read_image(path)
+            output=io.BytesIO();Image.fromarray((pixels/16).clip(0,255).astype('uint8')).save(output,format='PNG')
+            return output.getvalue()
+        return Response(await asyncio.to_thread(render),media_type='image/png')
 
     @app.get('/api/runs')
     async def list_runs():
