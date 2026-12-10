@@ -233,7 +233,8 @@ def _demo_frame(camera: dict, index: int, plan: dict, config: dict) -> dict:
             "pixel_format": fmt, "bit_depth": bits, "status": "Complete", "image": image}
 
 
-def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Event) -> Path:
+def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Event,
+                *, health_check=None, before_trigger=None) -> Path:
     """Capture finite raw streams, then optionally analyze the completed experiment."""
     plan = build_plan(config)
     experiment = create_experiment(Path(config["output_root"]), config)
@@ -256,6 +257,10 @@ def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Ev
     persistence_errors = []
     status = "complete"
 
+    def health():
+        if health_check is not None:
+            health_check()
+
     def record(event):
         # Disk failures must not bypass camera/connection cleanup or hide the
         # original capture error. Raw files already committed are left intact.
@@ -275,11 +280,13 @@ def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Ev
         _emit(emit, "progress", stage="capture", current=saved, total=plan["total_frames"])
 
     try:
+        health()
         if cancel.is_set():
             status = "cancelled"
         elif plan["backend"] == "demo":
             started = time.monotonic()
             for index in range(plan["frame_count_per_camera"]):
+                health()
                 due = started + plan["camera_delay_s"] + index / plan["effective_fps"]
                 if cancel.wait(max(0, due - time.monotonic())):
                     status = "cancelled"
@@ -294,6 +301,7 @@ def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Ev
             dg = DG645(config.get("dg", {}).get("host", ""),
                        int(config.get("dg", {}).get("port", 5024)))
             dg.connect()
+            health()
             # Configuration/readback must complete before any pulse is allowed.
             dg_info = dg.configure(config["dg"])
             experiment.manifest["dg_info"] = dg_info
@@ -301,6 +309,7 @@ def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Ev
             _emit(emit, "log", message=f"DG 설정/읽기값 확인 완료. 배선: {plan['dg_wiring']}. 아직 *TRG 전송 없음.")
             pair = MantaPair(config["cameras"], plan["effective_fps"], plan["frame_count_per_camera"])
             pair.__enter__()
+            health()
             experiment.manifest["camera_info"] = pair.info
             camera_info = pair.info.get("cameras", {})
             plan["camera_fps_readback_hz"] = {
@@ -327,6 +336,7 @@ def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Ev
                     + info["exposure_us"] / 1e6 for info in camera_info.values())
             experiment.flush()
             pair.arm()
+            health()
             pair.check_errors()
             _emit(emit, "state", message="두 카메라 준비 완료 · 외부 시작 신호 대기")
             experiment.manifest["camera_info"] = pair.info
@@ -344,6 +354,7 @@ def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Ev
                 def receive_during_ack():
                     try:
                         while not ack_writer_stop.is_set() and not cancel.is_set() and saved < plan["total_frames"]:
+                            health()
                             try:
                                 frame = pair.get(timeout=0.05)
                             except queue.Empty:
@@ -362,6 +373,9 @@ def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Ev
                     # Thread startup may take time; honor Stop before the write.
                     if cancel.is_set():
                         raise _CancelledBeforeTrigger()
+                    health()
+                    if before_trigger is not None:
+                        before_trigger()
                     # Mark before send: a TCP failure can occur after acceptance.
                     fired_at = time.monotonic()
                 experiment.record_event({"type": "trigger_preflight", "automatic_retries": 0})
@@ -389,6 +403,7 @@ def run_capture(config: dict, emit: Callable[[dict], None], cancel: threading.Ev
                 if cancel.is_set():
                     status = "cancelled"
                 while saved < plan["total_frames"]:
+                    health()
                     if cancel.is_set():
                         status = "cancelled"
                         break

@@ -1,0 +1,6 @@
+Requested artwork: Led Zeppelin, Mothership album cover.
+Album reference: https://discography.ledzeppelin.com/ms
+Downloaded artwork: https://redcat.ca/cdn/shop/products/MTctODM4Mi5qcGVn.jpg?v=1659120448
+Source page: https://redcat.ca/products/led-zeppelin-mothership-1
+Downloaded 2026-12-06 for the user's local application icon.
+Converted to 8-bit indexed Windows ICO, 16/24/32/48/64 pixels, preserving the full artwork and aspect ratio.

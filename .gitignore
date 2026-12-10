@@ -41,3 +41,16 @@ Thumbs.db
 # Local review and publish artifacts
 .test-data/
 .publish-payload/
+
+# Server builds, per-machine configuration and measurements
+node_modules/
+simulation-data/
+monitor-data/
+test-results/
+playwright-report/
+full-tests/
+pressure-tests/
+camera-tests/
+deploy_pc01/monitor_config.json
+validation/pc01_control/original_settings.json
+validation/pc01_control/*manifest.json
