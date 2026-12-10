@@ -1,8 +1,12 @@
-param([Parameter(Mandatory=$true)][string]$ManifestHash)
+param([Parameter(Mandatory=$true)][string]$ManifestHash,
+      [string]$Root = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference='Stop'
-$root='C:\Users\oh_intern\Documents\Mothership_EPICS'
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  throw 'Launch the trial from a standard PowerShell session. Only the monitor task changes request elevation.'
+}
+. (Join-Path $PSScriptRoot 'monitor_task_handoff.ps1')
 $stage=Join-Path $root 'validation\pc01_control'
-$taskName='Mothership-ReadOnly-Monitor'
 $data=Join-Path $root 'monitor-data'
 $run=Join-Path $root ('pressure-tests\trial-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))
 $log=Join-Path $data 'pressure_trial_launcher.log'
@@ -10,8 +14,6 @@ $process=$null
 $disabled=$false
 Start-Transcript -Path $log -Force
 try {
-  $principal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-  if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Administrator access required for the monitor handoff'}
   $manifestPath=Join-Path $stage 'manifest.json'
   if((Get-FileHash -LiteralPath $manifestPath).Hash -ne $ManifestHash){throw 'Manifest mismatch'}
   $manifest=Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
@@ -27,14 +29,19 @@ try {
   }
   $before | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $data 'before_pressure_trial.json') -Encoding UTF8
   $run | Set-Content -LiteralPath (Join-Path $data 'active_pressure_trial.txt') -Encoding ASCII
-  Disable-ScheduledTask -TaskName $taskName | Out-Null
+  # start_monitor records its Python supervisor, which waits for both the IOC and web process.
+  $monitorPid = [int](Get-Content -LiteralPath (Join-Path $data 'launcher.pid') -Raw)
+  if ($monitorPid -le 0 -or !(Get-Process -Id $monitorPid -ErrorAction SilentlyContinue)) {
+    throw 'Unable to identify the running monitor supervisor; trial not started.'
+  }
+  Set-TrialMonitorTask Disable
   $disabled=$true
   New-Item -ItemType File -Path (Join-Path $data 'SHUTDOWN') -Force | Out-Null
   $deadline=(Get-Date).AddSeconds(55)
   do {
     Start-Sleep -Seconds 1
     $listeners=@(Get-NetTCPConnection -State Listen -LocalPort 8765,6064 -ErrorAction SilentlyContinue)
-    $running=(Get-ScheduledTask -TaskName $taskName).State -eq 'Running'
+    $running=$null -ne (Get-Process -Id $monitorPid -ErrorAction SilentlyContinue)
   } while(($listeners.Count -gt 0 -or $running) -and (Get-Date) -lt $deadline)
   if($listeners.Count -gt 0 -or $running){throw 'Monitor did not stop gracefully; trial not started'}
   $arguments=@('-u',('"'+(Join-Path $stage 'pressure_trial.py')+'"'),'--config',('"'+(Join-Path $stage 'original_settings.json')+'"'),'--output',('"'+$run+'"'),'--execute-hardware')
@@ -60,8 +67,8 @@ try {
 } finally {
   if($null -ne $process){$process.Refresh()}
   if($disabled -and ($null -eq $process -or $process.HasExited)){
-    Enable-ScheduledTask -TaskName $taskName | Out-Null
-    Start-ScheduledTask -TaskName $taskName
+    Set-TrialMonitorTask Enable
+    Set-TrialMonitorTask Start
     Write-Output 'READ_ONLY_MONITOR_RESTART_REQUESTED'
   }
   Stop-Transcript

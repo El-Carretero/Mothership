@@ -1,10 +1,11 @@
 # Run once with administrator approval on PC01. Never starts an actuation mode.
+param([Parameter(Mandatory=$true)][string]$PythonHome)
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'lab_network.ps1')
 $root=Split-Path -Parent $PSScriptRoot
 $data=Join-Path $root 'monitor-data'
 $taskName='Mothership-ReadOnly-Monitor'
 $ruleName='Mothership-ReadOnly-Web-8765-Lab'
-$pythonHome='C:\Users\oh_intern\AppData\Local\Programs\Python\Python313'
 $basePython=Join-Path $pythonHome 'python.exe'
 New-Item -ItemType Directory -Force -Path $data | Out-Null
 Start-Transcript -Path (Join-Path $data 'autostart_install.log') -Force
@@ -24,7 +25,7 @@ try {
   & icacls.exe $data /grant '*S-1-5-19:(OI)(CI)M' /Q
   if($LASTEXITCODE -ne 0){throw 'Unable to grant monitor log access'}
   # Keep the same program, port and lab subnet restriction after DHCP changes.
-  Set-NetFirewallRule -Name $ruleName -Enabled True -Direction Inbound -Action Allow -Profile Any -Protocol TCP -LocalPort 8765 -LocalAddress '10.70.14.0/23' -RemoteAddress '10.70.14.0/23' -Program $basePython -EdgeTraversalPolicy Block | Out-Null
+  Set-NetFirewallRule -Name $ruleName -Enabled True -Direction Inbound -Action Allow -Profile Any -Protocol TCP -LocalPort 8765 -LocalAddress $labSubnet -RemoteAddress $labSubnet -Program $basePython -EdgeTraversalPolicy Block | Out-Null
   $action=New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+(Join-Path $PSScriptRoot 'start_monitor.ps1')+'" -Supervise') -WorkingDirectory $root
   $trigger=New-ScheduledTaskTrigger -AtStartup
   $trigger.Delay='PT20S'
@@ -32,7 +33,7 @@ try {
   $settings=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
   Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $servicePrincipal -Settings $settings -Description 'PC01 EPICS and web telemetry only. Flow output, triggers and acquisition unavailable. Runs before login.' -Force | Out-Null
   Export-ScheduledTask -TaskName $taskName | Set-Content -LiteralPath (Join-Path $data 'autostart_task.xml') -Encoding Unicode
-  $startup='C:\Users\oh_intern\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'
+  $startup=[Environment]::GetFolderPath('Startup')
   $shell=New-Object -ComObject WScript.Shell
   $shortcut=$shell.CreateShortcut((Join-Path $startup 'Mothership Status.lnk'))
   $shortcut.TargetPath="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
