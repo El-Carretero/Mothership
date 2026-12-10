@@ -4,9 +4,10 @@ $release=Split-Path -Parent $PSScriptRoot
 $data=Join-Path $Root 'control-data'
 $private=Join-Path $Root 'control-private'
 $python=Join-Path $Root '.venv\Scripts\python.exe'
+. (Join-Path $PSScriptRoot 'lab_network.ps1')
 $deadline=(Get-Date).AddSeconds(120)
 do {
-  $addresses=@(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {$_.IPAddress -match '^10\.70\.(14|15)\.\d+$' -and $_.AddressState -eq 'Preferred'} | Select-Object -ExpandProperty IPAddress)
+  $addresses=@(Get-LabAddress)
   if($addresses.Count){break}
   Start-Sleep -Seconds 2
 } while((Get-Date) -lt $deadline)
@@ -19,7 +20,7 @@ $arguments=@('-m','epics_server','--control-config',('"'+(Join-Path $private 'co
   '--operator-key-file',('"'+(Join-Path $private 'operator.key')+'"'),
   '--tls-cert',('"'+(Join-Path $private 'server.pem')+'"'),'--tls-key',('"'+(Join-Path $private 'server-key.pem')+'"'),
   '--data-dir',('"'+$data+'"'),'--port','8766','--viewer-port','8765',
-  '--web-host','0.0.0.0','--allow-host','20255566-p01','--allow-client-subnet','10.70.14.0/23')
+  '--web-host','0.0.0.0','--allow-host',[Environment]::MachineName,'--allow-client-subnet',$labSubnet)
 foreach($address in $addresses){$arguments+=@('--allow-host',$address)}
 $process=Start-Process -FilePath $python -WorkingDirectory $release -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $data 'server.stdout.log') -RedirectStandardError (Join-Path $data 'server.stderr.log')
 $null=$process.Handle

@@ -5,5 +5,5 @@
     "nomarski": "REPLACE_WITH_REGISTERED_NOMARSKI_ID",
     "mach_zehnder": "REPLACE_WITH_REGISTERED_MACH_ZEHNDER_ID"
   },
-  "operator_url": "https://20255566-p01:8766"
+  "operator_url": "https://pc01.example.invalid:8766"
 }

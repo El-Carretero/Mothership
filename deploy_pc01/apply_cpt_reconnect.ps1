@@ -1,6 +1,6 @@
 param([Parameter(Mandatory=$true)][string]$SourceHash)
 $ErrorActionPreference='Stop'
-$root='C:\Users\oh_intern\Documents\Mothership_EPICS'
+$root=Split-Path -Parent $PSScriptRoot
 $data=Join-Path $root 'monitor-data'
 $stage=Join-Path $root 'updates\cpt-reconnect-20261207'
 $source=Join-Path $stage 'monitor.py'

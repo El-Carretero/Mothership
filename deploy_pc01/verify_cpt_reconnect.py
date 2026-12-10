@@ -1,7 +1,7 @@
 """Read-only PC01 CPT recovery verification; never writes EPICS or equipment commands."""
 import json, math, os, time, urllib.request, sys
 from pathlib import Path
-root=Path(r"C:\Users\oh_intern\Documents\Mothership_EPICS")
+root=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(root))
 from app_core import INIT_TRACE
 from epics_server.monitor import DG_QUERIES

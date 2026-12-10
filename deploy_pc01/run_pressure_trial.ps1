@@ -1,6 +1,11 @@
-param([Parameter(Mandatory=$true)][string]$ManifestHash)
+param([Parameter(Mandatory=$true)][string]$ManifestHash,
+      [string]$Root = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference='Stop'
-$root='C:\Users\oh_intern\Documents\Mothership_EPICS'
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  throw 'Launch the trial from a standard PowerShell session. Only the monitor task changes request elevation.'
+}
+. (Join-Path $PSScriptRoot 'monitor_task_handoff.ps1')
 $stage=Join-Path $root 'validation\pc01_control'
 $taskName='Mothership-ReadOnly-Monitor'
 $data=Join-Path $root 'monitor-data'
@@ -10,8 +15,6 @@ $process=$null
 $disabled=$false
 Start-Transcript -Path $log -Force
 try {
-  $principal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-  if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Administrator access required for the monitor handoff'}
   $manifestPath=Join-Path $stage 'manifest.json'
   if((Get-FileHash -LiteralPath $manifestPath).Hash -ne $ManifestHash){throw 'Manifest mismatch'}
   $manifest=Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
@@ -27,7 +30,7 @@ try {
   }
   $before | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $data 'before_pressure_trial.json') -Encoding UTF8
   $run | Set-Content -LiteralPath (Join-Path $data 'active_pressure_trial.txt') -Encoding ASCII
-  Disable-ScheduledTask -TaskName $taskName | Out-Null
+  Set-TrialMonitorTask Disable
   $disabled=$true
   New-Item -ItemType File -Path (Join-Path $data 'SHUTDOWN') -Force | Out-Null
   $deadline=(Get-Date).AddSeconds(55)
@@ -60,8 +63,8 @@ try {
 } finally {
   if($null -ne $process){$process.Refresh()}
   if($disabled -and ($null -eq $process -or $process.HasExited)){
-    Enable-ScheduledTask -TaskName $taskName | Out-Null
-    Start-ScheduledTask -TaskName $taskName
+    Set-TrialMonitorTask Enable
+    Set-TrialMonitorTask Start
     Write-Output 'READ_ONLY_MONITOR_RESTART_REQUESTED'
   }
   Stop-Transcript

@@ -16,17 +16,16 @@ $python=Join-Path $root '.venv\Scripts\python.exe'
 $config=Join-Path $PSScriptRoot 'monitor_config.json'
 # DHCP can change the lab address across boots. Wait for an address in the
 # explicitly approved subnet; never open an equipment or public subnet.
+. (Join-Path $PSScriptRoot 'lab_network.ps1')
 $deadline=(Get-Date).AddSeconds(120)
 do {
-  $labAddresses=@(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-    Where-Object {$_.IPAddress -match '^10\.70\.(14|15)\.\d+$' -and $_.AddressState -eq 'Preferred'} |
-    Select-Object -ExpandProperty IPAddress)
+  $labAddresses=@(Get-LabAddress)
   if($labAddresses.Count -gt 0){break}
   Start-Sleep -Seconds 2
 } while((Get-Date) -lt $deadline)
 if($labAddresses.Count -eq 0){throw 'No approved lab-network address; the scheduled task will retry.'}
 $arguments=@('-m','epics_server','--monitor-config',('"'+$config+'"'),'--data-dir',('"'+$data+'"'),
-  '--web-host','0.0.0.0','--allow-host','20255566-p01','--allow-client-subnet','10.70.14.0/23')
+  '--web-host','0.0.0.0','--allow-host',[Environment]::MachineName,'--allow-client-subnet',$labSubnet)
 foreach($address in $labAddresses){$arguments+=@('--allow-host',$address)}
 $env:PYTHONDONTWRITEBYTECODE='1'
 $process=Start-Process -FilePath $python -WorkingDirectory $root -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $data 'server.stdout.log') -RedirectStandardError (Join-Path $data 'server.stderr.log')

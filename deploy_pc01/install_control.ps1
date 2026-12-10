@@ -1,12 +1,14 @@
-param([Parameter(Mandatory=$true)][string]$Root)
+param([Parameter(Mandatory=$true)][string]$Root,
+      [Parameter(Mandatory=$true)][Security.Principal.SecurityIdentifier]$OperatorSid,
+      [Parameter(Mandatory=$true)][string]$PythonHome)
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'lab_network.ps1')
 $release=Split-Path -Parent $PSScriptRoot
 $private=Join-Path $Root 'control-private'
 $data=Join-Path $Root 'control-data'
 $oldData=Join-Path $Root 'monitor-data'
 $oldTask='Mothership-ReadOnly-Monitor'
 $newTask='Mothership-Control-Server'
-$pythonHome='C:\Users\oh_intern\AppData\Local\Programs\Python\Python313'
 $oldStopped=$false
 $newRegistered=$false
 Start-Transcript -Path (Join-Path $Root 'control-install.log') -Force
@@ -37,7 +39,7 @@ try {
     & icacls.exe $path /grant $grant /Q
     if($LASTEXITCODE -ne 0){throw 'Service data/ownership lock access failed'}
   }
-  & icacls.exe $private /inheritance:r /grant:r '*S-1-5-19:(OI)(CI)RX' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '20255566-p01\oh_intern:(OI)(CI)F' /Q
+  & icacls.exe $private /inheritance:r /grant:r '*S-1-5-19:(OI)(CI)RX' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' ('*'+$OperatorSid.Value+':(OI)(CI)F') /Q
   if($LASTEXITCODE -ne 0){throw 'Private key ACL failed'}
   $action=New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+(Join-Path $PSScriptRoot 'start_control.ps1')+'" -Root "'+$Root+'" -Supervise') -WorkingDirectory $release
   $trigger=New-ScheduledTaskTrigger -AtStartup;$trigger.Delay='PT20S'
@@ -45,7 +47,7 @@ try {
   $settings=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
   Register-ScheduledTask -TaskName $newTask -Action $action -Trigger $trigger -Principal $service -Settings $settings -Description 'EPICS hardware control. Starts disarmed; authenticated operator and explicit arm/start required.' | Out-Null
   $newRegistered=$true
-  New-NetFirewallRule -Name 'Mothership-Control-HTTPS-8766-Lab' -DisplayName 'Mothership authenticated HTTPS control (lab only)' -Direction Inbound -Action Allow -Profile Any -Protocol TCP -LocalPort 8766 -LocalAddress '10.70.14.0/23' -RemoteAddress '10.70.14.0/23' -Program (Join-Path $pythonHome 'python.exe') -EdgeTraversalPolicy Block | Out-Null
+  New-NetFirewallRule -Name 'Mothership-Control-HTTPS-8766-Lab' -DisplayName 'Mothership authenticated HTTPS control (lab only)' -Direction Inbound -Action Allow -Profile Any -Protocol TCP -LocalPort 8766 -LocalAddress $labSubnet -RemoteAddress $labSubnet -Program (Join-Path $pythonHome 'python.exe') -EdgeTraversalPolicy Block | Out-Null
   Disable-ScheduledTask -TaskName $oldTask | Out-Null
   New-Item -ItemType File -Force -Path (Join-Path $oldData 'SHUTDOWN') | Out-Null
   $deadline=(Get-Date).AddSeconds(70)
