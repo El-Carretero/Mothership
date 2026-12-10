@@ -15,6 +15,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.backends.backend_qt import NavigationToolbar2QT
 
 import app_core as core
+from .retro_theme import style_trend, refresh_trend_labels
 
 
 class LockedCanvas(FigureCanvasQTAgg):
@@ -57,7 +58,8 @@ class PressurePanel(QWidget):
         self.dialogs = []
         root = QVBoxLayout(self)
         top = QHBoxLayout()
-        top.addWidget(QLabel(f"MFCPT {core.VERSION} · CPT 압력 / NEX1200 유량"))
+        section = QLabel(f"PRESSURE & FLOW  /  MFCPT {core.VERSION}")
+        section.setObjectName("sectionLabel"); top.addWidget(section)
         top.addStretch()
         button("기록 열기", self.open_history, top)
         button("현재 구간 내보내기", self.export_live, top)
@@ -68,13 +70,17 @@ class PressurePanel(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.setMaximumHeight(140)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.setMaximumHeight(145)
+        self.table.setMinimumHeight(140)
         self.table.cellClicked.connect(lambda row, col: self.channel.setCurrentIndex(row))
         root.addWidget(self.table)
         split = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(split, 1)
-        controls = QWidget()
+        controls = QWidget(); controls.setObjectName("controlBay")
         left = QVBoxLayout(controls)
+        caption = QLabel("CHANNEL CONTROL"); caption.setObjectName("sectionLabel")
+        left.addWidget(caption)
         form = QFormLayout()
         self.channel = QComboBox(); self.channel.addItems(["CH1", "CH2", "CH3"])
         self.channel.currentIndexChanged.connect(lambda i: self.select_channel(i + 1))
@@ -90,8 +96,9 @@ class PressurePanel(QWidget):
         self.disconnect_button = button("Disconnect", lambda: self.send("disconnect", self.current), left)
         self.apply_button = button("설정 적용", self.apply, left)
         self.start_button = button("START OUTPUT", lambda: self.apply(start=True), left)
+        self.start_button.setObjectName("startOutput")
         self.stop_button = button("STOP OUTPUT", lambda: self.send("stop", self.current), left)
-        self.stop_button.setStyleSheet("background:#a53636;color:white;font-weight:bold")
+        self.stop_button.setObjectName("stopOutput")
         self.scan_button = button("AutoScan", self.start_scan, left)
         button("Fault 해제", lambda: self.send("clear_fault", self.current), left)
         button("장비 / 제어 설정", self.settings, left)
@@ -103,9 +110,10 @@ class PressurePanel(QWidget):
             button("데모 고장 적용", lambda: self.send("demo_fault", self.current,
                 kind="" if self.fault.currentIndex() == 0 else self.fault.currentText()), left)
         self.detail = QLabel(); self.detail.setWordWrap(True)
+        self.detail.setObjectName("terminalDetail")
         left.addWidget(self.detail); left.addStretch()
         scroller = QScrollArea(); scroller.setWidgetResizable(True); scroller.setWidget(controls)
-        scroller.setMinimumWidth(270); split.addWidget(scroller)
+        scroller.setMinimumWidth(290); split.addWidget(scroller)
         right = QWidget(); rlayout = QVBoxLayout(right)
         chartbar = QHBoxLayout()
         self.window = QComboBox(); self.window.addItems(["10", "30", "60", "300", "600"]); self.window.setCurrentText("60")
@@ -115,13 +123,20 @@ class PressurePanel(QWidget):
         chartbar.addWidget(self.pause); chartbar.addWidget(self.auto_y); chartbar.addStretch()
         rlayout.addLayout(chartbar)
         self.chart = core.TrendFigure()
+        style_trend(self.chart)
         self.canvas = LockedCanvas(self.chart.figure)
         rlayout.addWidget(self.canvas, 1)
-        rlayout.addWidget(QLabel("ACK = 장비가 수락한 명령값 · 실제 유량은 RF 측정값 · 압력 단위는 보정 설정 기준"))
+        hint = QLabel("ACK = 장비가 수락한 명령값 · 실제 유량은 RF 측정값 · 압력 단위는 보정 설정 기준")
+        hint.setObjectName("statusHint"); hint.setWordWrap(True); rlayout.addWidget(hint)
         split.addWidget(right); split.setStretchFactor(1, 1)
-        self.logs = QPlainTextEdit(); self.logs.setReadOnly(True); self.logs.setMaximumBlockCount(1000); self.logs.setMaximumHeight(105)
+        split.setSizes([310, 1100])
+        log_title = QLabel("EVENT LOG / 시스템 기록"); log_title.setObjectName("sectionLabel")
+        root.addWidget(log_title)
+        self.logs = QPlainTextEdit(); self.logs.setReadOnly(True); self.logs.setMaximumBlockCount(1000); self.logs.setMaximumHeight(76)
+        self.logs.setPlaceholderText("> 대기 중 · 연결 및 제어 이벤트가 여기에 표시됩니다.")
         root.addWidget(self.logs)
         self.status = QLabel("Connect는 출력을 켜지 않습니다. START OUTPUT으로 시작합니다.")
+        self.status.setObjectName("statusHint")
         self.status.setWordWrap(True); root.addWidget(self.status)
         self.timer = QTimer(self); self.timer.setInterval(100); self.timer.timeout.connect(self.poll); self.timer.start()
         self.select_channel(1)
@@ -212,6 +227,7 @@ class PressurePanel(QWidget):
                 cfg = self.engine.configs[self.current - 1]
                 self.chart.update(rows, end, width, cfg.flow_unit, autoscale=self.auto_y.isChecked(),
                                   target_tolerance=cfg.lock_error, pressure_label=cfg.pressure_label)
+                refresh_trend_labels(self.chart)
                 self.canvas.draw_idle()
             finally:
                 core.PLOT_LOCK.release()
@@ -342,7 +358,8 @@ class HistoryDialog(QDialog):
         button("구간 보기", self.refresh, controls)
         button("전체", self.all, controls)
         button("CSV + 그림 내보내기", self.export, controls)
-        self.chart = core.TrendFigure(); self.canvas = LockedCanvas(self.chart.figure)
+        self.chart = core.TrendFigure(); style_trend(self.chart)
+        self.canvas = LockedCanvas(self.chart.figure)
         root.addWidget(NavigationToolbar2QT(self.canvas, self)); root.addWidget(self.canvas, 1)
         self.detail = QLabel("그래프를 클릭하면 해당 시점의 기록을 확인합니다."); self.detail.setWordWrap(True); root.addWidget(self.detail)
         self.canvas.mpl_connect("button_press_event", self.inspect)
@@ -366,6 +383,7 @@ class HistoryDialog(QDialog):
             self.chart.reset_limits()
             self.chart.update(data["control"], end, end-start, cfg.get("flow_unit", "device unit"), live=False,
                               pressure_rows=data["pressure"], pressure_label=cfg.get("pressure_label", "Pressure"))
+            refresh_trend_labels(self.chart)
             self.canvas.draw_idle()
             self.detail.setText(f"표시 구간 {end-start:.3f} s · 표시 bin {data['bin_seconds']:.6g} s")
         self.panel.job(lambda: core.history_plot(self.path, idx, start, end), done)

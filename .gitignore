@@ -37,3 +37,7 @@ build/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Local review and publish artifacts
+.test-data/
+.publish-payload/

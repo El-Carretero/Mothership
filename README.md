@@ -1,4 +1,26 @@
-# Mothership
+# Mothership — Local GUI
+
+**2026-12-10:** This `main` branch is the local Windows desktop edition. The
+classic Windows 95/98 console uses beveled controls, inset image panels and
+DOS-style pressure/flow displays. The GUI redesign changes presentation only.
+The control engine, experiment sequence and device drivers are retained.
+
+| Edition | Branch | Start |
+|---|---|---|
+| Local desktop GUI | [`main`](https://github.com/El-Carretero/Mothership/tree/main) | `install.bat`, then `run_demo.bat` |
+| EPICS server and browser UI | [`epics-server`](https://github.com/El-Carretero/Mothership/tree/epics-server) | See that branch's README |
+
+Use separate checkouts and Python environments for the two editions. Existing
+PC01 services and local device settings are not changed by checking out a branch.
+The server branch includes the shared desktop sources for reuse, but its normal
+entry point is `python -m epics_server` and its screen is `control_ui`.
+
+`run_demo.bat` opens simulated devices for GUI review. `run.bat` is the existing
+hardware-capable desktop entry point; launching it does not automatically enable
+flow, trigger the DG645 or start camera capture.
+
+The screenshots farther below show the earlier visual theme. The current GUI is
+the classic console described above; device behavior and version remain 1.1.0.
 
 **2026-11-17 / 1.1.0:** GUI error notifications and plot-lock waits corrected; all four storage and code-structure optimizations implemented. **230 tests passed, 13 SDK-dependent skips**; five repeated GUI suites passed. This release was validated with demo/mock devices. [Changes, reproductions and validation scope (한국어)](docs/RELEASE_1.1.0_KO.md).
 

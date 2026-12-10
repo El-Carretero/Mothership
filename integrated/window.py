@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QLabel, QPushButton, QMessageBox
+from PySide6.QtWidgets import QApplication, QFrame, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QLabel, QPushButton, QMessageBox
 
 from app_core import atomic_json, display_number
 from dualcam.gui import MainWindow as AcquisitionWindow
@@ -11,12 +11,16 @@ from .pressure_ui import PressurePanel
 from .session import capture_with_telemetry
 from qt_helpers import show_warning
 from . import __version__
+from .retro_theme import apply_classic_theme, IMAGE_STYLE
 
 
 class IntegratedAcquisition(AcquisitionWindow):
     def __init__(self, engine, **kwargs):
         self.pressure_engine = engine
         super().__init__(demo=engine.demo, **kwargs)
+        self.setStyleSheet("")  # Use the integrated console theme for both tabs.
+        for panes in self.panes.values():
+            for pane in panes.values(): pane.setStyleSheet(IMAGE_STYLE)
         self.backend.setCurrentIndex(self.backend.findData("demo" if engine.demo else "hardware"))
         self.backend.setEnabled(False)
         self.backend.setToolTip("모드 변경은 앱을 종료한 뒤 run.bat / run_demo.bat로 실행하세요.")
@@ -42,31 +46,41 @@ class IntegratedAcquisition(AcquisitionWindow):
 class MainWindow(QMainWindow):
     def __init__(self, engine, settings_file=None, output=None):
         super().__init__()
+        apply_classic_theme()
         self.engine = engine
         self.closing = False
         self.shutdown_requested = False
         self.shutdown_warning_shown = False
         self.setWindowTitle(f"Gas Interferometry Control v{__version__} · " + ("DEMO" if engine.demo else "실제 장비"))
-        self.resize(1560, 1080)
-        root = QWidget(); self.setCentralWidget(root); layout = QVBoxLayout(root)
-        bar = QHBoxLayout()
-        title = QLabel(f"GAS CONTROL + DUAL INTERFEROMETRY  |  v{__version__}")
-        title.setStyleSheet("font-weight:bold;padding-right:12px")
-        bar.addWidget(title)
-        mode = QLabel("DEMO · 모의 장비" if engine.demo else "실제 장비")
-        mode.setStyleSheet("font-weight:bold;color:#9a5200;padding-right:12px")
+        available = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1560, available.width() - 40), min(1000, available.height() - 60))
+        root = QWidget(); root.setObjectName("consoleRoot")
+        self.setCentralWidget(root); layout = QVBoxLayout(root)
+        layout.setContentsMargins(10, 10, 10, 8); layout.setSpacing(8)
+        masthead = QFrame(); masthead.setObjectName("masthead")
+        heading = QHBoxLayout(masthead); heading.setContentsMargins(14, 9, 14, 9)
+        identity = QVBoxLayout(); identity.setSpacing(0)
+        title = QLabel("MOTHERSHIP"); title.setObjectName("brand")
+        subtitle = QLabel("GAS CONTROL / DUAL INTERFEROMETRY"); subtitle.setObjectName("subtitle")
+        identity.addWidget(title); identity.addWidget(subtitle); heading.addLayout(identity, 1)
+        edition = QLabel(f"LOCAL CONSOLE  /  v{__version__}"); edition.setObjectName("edition")
+        heading.addWidget(edition); layout.addWidget(masthead)
+        bar = QHBoxLayout(); bar.setSpacing(8)
+        mode = QLabel("DEMO / 모의 장비" if engine.demo else "HARDWARE / 실제 장비")
+        mode.setObjectName("modeBadge")
         bar.addWidget(mode)
         self.summary = QLabel("압력·유량 연결 대기"); self.summary.setWordWrap(True)
+        self.summary.setObjectName("summary")
         bar.addWidget(self.summary, 1)
-        self.stop_all_button = QPushButton("전체 중지")
-        self.stop_all_button.setStyleSheet("background:#a53636;color:white;padding:10px;font-weight:bold")
+        self.stop_all_button = QPushButton("■  전체 중지 / STOP ALL")
+        self.stop_all_button.setObjectName("stopAll")
         self.stop_all_button.clicked.connect(self.stop_all); bar.addWidget(self.stop_all_button)
         layout.addLayout(bar)
         self.tabs = QTabWidget(); layout.addWidget(self.tabs, 1)
         self.pressure = PressurePanel(engine)
         self.acquisition = IntegratedAcquisition(engine, settings_file=settings_file, output=output)
-        self.tabs.addTab(self.pressure, "압력 / 유량 제어")
-        self.tabs.addTab(self.acquisition, "DG645 / 카메라 / 위상·밀도 분석")
+        self.tabs.addTab(self.pressure, "01  압력 / 유량 제어")
+        self.tabs.addTab(self.acquisition, "02  DG645 / 카메라 / 위상·밀도 분석")
         self.pressure.changed.connect(self.update_summary)
         self.statusBar().showMessage("촬영과 MFC 출력은 각각 시작합니다. 전체 중지: MFC 정지 + 촬영/분석 중단 요청.")
         self.close_timer = QTimer(self); self.close_timer.setInterval(100); self.close_timer.timeout.connect(self.finish_close)
